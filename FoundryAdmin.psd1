@@ -21,7 +21,7 @@
         'Set-FoundryReadOnly','Test-FoundryReadOnly',
         'New-FoundryCancellation','Stop-FoundryOperation','Test-FoundryCancelled',
         'Get-FoundryRestStats','Invoke-FoundryRest','Get-FoundryLogBuffer','Get-FoundryLogPath',
-        'Write-FoundryLog','Write-FoundryAudit','Get-FoundrySettings','Save-FoundrySettings',
+        'Write-FoundryLog','Write-FoundryAudit','Get-FoundrySettings','Save-FoundrySettings','Get-FoundrySettingsPath',
         'Get-FoundrySubscriptionList','Test-FoundryDiagnosticSetting','Show-FoundryAdmin',
         'New-FoundryDeployment','Get-FoundryRegion','Import-FoundryGui',
         'ConvertTo-FoundryGridRow','Select-FoundryGridFilter','Get-FoundryGridSummary',

@@ -100,6 +100,7 @@ Export-ModuleMember -Function @(
     'Write-FoundryAudit'
     'Get-FoundrySettings'
     'Save-FoundrySettings'
+    'Get-FoundrySettingsPath'
     'Get-FoundrySubscriptionList'
     'Test-FoundryDiagnosticSetting'
 

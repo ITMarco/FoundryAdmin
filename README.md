@@ -2,7 +2,46 @@
 
 Inventory, govern and deploy Microsoft Foundry / Azure OpenAI models across an Azure tenant.
 
-Free to use and modify (MIT). Provided as-is.
+---
+
+# ▶ HOW TO RUN IT
+
+**Double-click `FoundryAdmin.cmd`.**
+
+That is the whole answer. It handles execution policy, STA mode and the module import.
+
+If you prefer a console:
+
+```powershell
+cd path\to\FoundryAdmin
+.\Start-FoundryAdmin.ps1
+```
+
+### Nothing happens?
+
+```powershell
+.\Start-FoundryAdmin.ps1 -Diagnose
+```
+
+That prints PowerShell version, apartment state, which Az modules are present, where the
+logs live, whether you are signed in, and whether WinForms loads — then tells you which
+one is wrong.
+
+### Do NOT run these — they do nothing
+
+| File | Why |
+|---|---|
+| `Public\Show-FoundryAdmin.ps1` | Only *defines* a function. Running it produces no output and no window. |
+| `Gui\*.ps1` | Same — definitions only. |
+| `FoundryAdmin.psm1` | The module body. Import it, don't execute it. |
+
+Only `Start-FoundryAdmin.ps1` (or `FoundryAdmin.cmd`) starts anything.
+
+### First run
+
+Requires Windows and PowerShell 5.1+. The launcher offers to install the three Az modules
+if they are missing. Then click **Sign in** in the window header — nothing loads until
+you are signed in, and the grid stays empty until you press **Refresh**.
 
 ---
 
