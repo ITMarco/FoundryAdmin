@@ -73,7 +73,7 @@ function Get-FoundryInventory {
 
     if (@($subs).Count -eq 0) {
         Write-FoundryLog -Message 'No subscriptions in scope.' -Level WARN | Out-Null
-        return ,[object[]]@()
+        return [object[]]@()
     }
     & $report "Scanning $(@($subs).Count) subscription(s)."
 
@@ -87,7 +87,7 @@ function Get-FoundryInventory {
 
     if (@($accounts).Count -eq 0) {
         & $report 'No Foundry / OpenAI resources found.'
-        return ,[object[]]@()
+        return [object[]]@()
     }
 
     foreach ($a in $accounts) {
@@ -132,5 +132,5 @@ function Get-FoundryInventory {
     Write-FoundryLog -Message ("ARM calls: {0}, retries: {1}, throttled: {2}, failed: {3}" -f `
         $stats.Calls, $stats.Retries, $stats.Throttled, $stats.Failed) -Level DATA | Out-Null
 
-    ,[object[]]@($inventory)
+    [object[]]@($inventory)
 }

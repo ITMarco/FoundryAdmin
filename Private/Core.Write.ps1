@@ -242,7 +242,7 @@ function Get-FoundryRoleAssignment {
     }
     catch {
         Write-FoundryLog -Message "Could not read role assignments for '$($Row.AccountName)': $($_.Exception.Message)" -Level WARN | Out-Null
-        return ,[object[]]@()
+        return [object[]]@()
     }
 
     $out = foreach ($a in $assignments) {
@@ -257,7 +257,7 @@ function Get-FoundryRoleAssignment {
             IsInherited      = ($a.Scope -ne $Row.AccountId)
         }
     }
-    ,[object[]]@($out | Sort-Object IsInherited, RoleDefinitionName, DisplayName)
+    [object[]]@($out | Sort-Object IsInherited, RoleDefinitionName, DisplayName)
 }
 
 function Grant-FoundryRole {

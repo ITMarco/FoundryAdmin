@@ -245,5 +245,5 @@ function Invoke-FoundryRestPaged {
         if ($r.Json -and $r.Json.nextLink) { $uri = [string]$r.Json.nextLink } else { break }
     }
 
-    ,[object[]]$all.ToArray()
+    [object[]]$all.ToArray()
 }

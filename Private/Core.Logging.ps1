@@ -152,7 +152,7 @@ function Get-FoundryLogBuffer {
     <# Returns every buffered diagnostic entry. #>
     [CmdletBinding()]
     param()
-    ,[object[]]$script:LogBuffer
+    [object[]]$script:LogBuffer
 }
 
 function Get-FoundryLogPath {

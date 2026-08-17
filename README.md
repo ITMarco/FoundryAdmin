@@ -6,7 +6,7 @@ Free to use and modify (MIT). Provided as-is.
 
 ---
 
-## Status — Phase 1 (engine) complete and tested
+## Status — GUI + engine, 75 tests green
 
 | Capability | State |
 |---|---|
@@ -17,7 +17,7 @@ Free to use and modify (MIT). Provided as-is.
 | Export for chargeback/audit | Done |
 | Append-only audit log of changes | Done |
 | Write ops (capacity, tags, keys, RBAC, delete) | Done, `-WhatIf` + read-only brake |
-| **Multi-tab GUI (Manage LLMs / Add LLM)** | **Phase 2 — not in this drop** |
+| **Multi-tab GUI (Manage LLMs / Add LLM)** | Done — `Show-FoundryAdmin` |
 
 Everything below works today from the console and from Task Scheduler.
 
@@ -28,8 +28,20 @@ Everything below works today from the console and from Task Scheduler.
 ```powershell
 Install-Module Az.Accounts, Az.Resources, Az.CognitiveServices -Scope CurrentUser
 Import-Module .\FoundryAdmin\FoundryAdmin.psd1
-Connect-AzAccount
+Show-FoundryAdmin
 ```
+
+That opens the window. Sign in from the header — everything else follows from there.
+
+Header (tenant, account, sign-in, read-only toggle, log) stays visible above two tabs:
+
+* **Manage LLMs** — default. Every deployment in the tenant: risk, model, capacity,
+  tokens used, peak %, owner, cost centre, retirement date. Search, "needs attention
+  only", usage-window picker, Export CSV, Cancel mid-scan. Double-click a row to edit.
+* **Add LLM** — deploy a model. Region and model dropdowns are live; deprecated models
+  are excluded. The Anthropic provider-data box enables itself for Claude models.
+
+Prefer the console? Everything below still works without the GUI.
 
 ## The three things it answers
 

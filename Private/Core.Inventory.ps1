@@ -42,7 +42,7 @@ function Get-FoundrySubscriptionList {
         }
     }
 
-    ,[object[]]@($out | Sort-Object Name)
+    [object[]]@($out | Sort-Object Name)
 }
 
 function Get-FoundryAccountList {
@@ -61,7 +61,7 @@ function Get-FoundryAccountList {
         [scriptblock]$Progress
     )
 
-    if (-not $SubscriptionIds -or $SubscriptionIds.Count -eq 0) { return ,[object[]]@() }
+    if (-not $SubscriptionIds -or $SubscriptionIds.Count -eq 0) { return [object[]]@() }
 
     $accounts = New-Object System.Collections.Generic.List[object]
 
@@ -154,7 +154,7 @@ resources
         }
     }
 
-    ,[object[]]$accounts
+    [object[]]$accounts
 }
 
 function ConvertTo-FoundryTagHash {
@@ -284,5 +284,81 @@ function Get-FoundryDeploymentList {
         }
     }
 
-    ,[object[]]$rows
+    [object[]]$rows
+}
+
+function Get-FoundryRegion {
+    <#
+    .SYNOPSIS
+        Regions that support Cognitive Services accounts, for the Add LLM tab.
+    .DESCRIPTION
+        Deliberately NOT Get-AzLocation: that cmdlet enumerates EVERY resource provider in
+        the subscription and cross-references locations, which regularly takes 60s+ and
+        makes the window look hung. Two narrow REST calls answer the same question in
+        about a second - the subscription's locations, and the display names the
+        CognitiveServices provider supports - then intersect them.
+    #>
+    [CmdletBinding()]
+    param(
+        $Context,
+        [Parameter(Mandatory = $true)][string]$SubscriptionId,
+        $Cancellation
+    )
+
+    $regions = New-Object System.Collections.Generic.List[object]
+
+    try {
+        $loc = Invoke-FoundryRest -Path "/subscriptions/$SubscriptionId/locations?api-version=2022-12-01" `
+                    -Method GET -Context $Context -Cancellation $Cancellation
+        if (-not $loc.Success) { throw "locations returned HTTP $($loc.StatusCode)" }
+
+        $prov = Invoke-FoundryRest -Path "/subscriptions/$SubscriptionId/providers/Microsoft.CognitiveServices?api-version=2021-04-01" `
+                    -Method GET -Context $Context -Cancellation $Cancellation
+        if (-not $prov.Success) { throw "provider returned HTTP $($prov.StatusCode)" }
+
+        $accountsType = $prov.Json.resourceTypes | Where-Object { $_.resourceType -eq 'accounts' } | Select-Object -First 1
+
+        # Case- and whitespace-insensitive, so a cosmetic difference between the two APIs
+        # ("West US 2" vs "West US2") cannot silently empty the list.
+        $supported = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($d in @($accountsType.locations)) {
+            if ($d) { [void]$supported.Add((([string]$d) -replace '\s', '')) }
+        }
+
+        $physical = New-Object System.Collections.Generic.List[object]
+        foreach ($l in @($loc.Json.value)) {
+            if ($l.metadata -and $l.metadata.regionType -and $l.metadata.regionType -ne 'Physical') { continue }
+            $physical.Add($l) | Out-Null
+            if ($supported.Count -gt 0 -and -not $supported.Contains((([string]$l.displayName) -replace '\s', ''))) { continue }
+            $regions.Add([PSCustomObject]@{
+                Display  = "$($l.displayName)  ($($l.name))"
+                Location = [string]$l.name
+            }) | Out-Null
+        }
+
+        # Fail open: an empty intersection means the two APIs disagreed, not that Azure has
+        # no regions. Showing every physical region beats showing none.
+        if ($regions.Count -eq 0 -and $physical.Count -gt 0) {
+            foreach ($l in $physical) {
+                $regions.Add([PSCustomObject]@{
+                    Display  = "$($l.displayName)  ($($l.name))"
+                    Location = [string]$l.name
+                }) | Out-Null
+            }
+        }
+    }
+    catch {
+        Write-FoundryLog -Message "Fast region lookup failed ($($_.Exception.Message)); falling back to Get-AzLocation." -Level WARN | Out-Null
+        $regions.Clear()
+        Get-AzLocation -DefaultProfile $Context |
+            Where-Object { $_.Providers -contains 'Microsoft.CognitiveServices' } |
+            ForEach-Object {
+                $regions.Add([PSCustomObject]@{
+                    Display  = "$($_.DisplayName)  ($($_.Location))"
+                    Location = $_.Location
+                }) | Out-Null
+            }
+    }
+
+    [object[]]@($regions | Sort-Object Display)
 }

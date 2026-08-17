@@ -41,7 +41,7 @@ function Get-FoundryRegionCatalog {
         -Context $Context -Cancellation $Cancellation
 
     $script:CatalogCache[$key] = $rows
-    ,[object[]]$rows
+    [object[]]$rows
 }
 
 function ConvertTo-FoundryCatalogEntry {
@@ -224,7 +224,7 @@ function Get-FoundryDeployableModel {
         }) | Out-Null
     }
 
-    ,[object[]]@($out | Sort-Object Name, @{ Expression = 'Version'; Descending = $true })
+    [object[]]@($out | Sort-Object Name, @{ Expression = 'Version'; Descending = $true })
 }
 
 function Get-FoundryNewerVersion {
@@ -255,5 +255,5 @@ function Get-FoundryNewerVersion {
         if ([string]$e.Version -gt [string]$Row.ModelVersion) { $newer.Add($e) | Out-Null }
     }
 
-    ,[object[]]@($newer | Sort-Object Version -Descending)
+    [object[]]@($newer | Sort-Object Version -Descending)
 }

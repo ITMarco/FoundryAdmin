@@ -24,6 +24,10 @@ jobs:
         shell: pwsh
         run: ./Tests/Test-Engine.ps1
 
+      - name: Run view-model tests
+        shell: pwsh
+        run: ./Tests/Test-View.ps1
+
   script-analysis:
     name: PSScriptAnalyzer
     runs-on: windows-latest

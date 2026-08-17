@@ -142,7 +142,7 @@ function Add-FoundryUsageToInventory {
     )
 
     $rows = @($Inventory)
-    if ($rows.Count -eq 0) { return ,[object[]]$rows }
+    if ($rows.Count -eq 0) { return [object[]]$rows }
 
     $byAccount = $rows | Group-Object AccountId
     $i = 0
@@ -183,7 +183,7 @@ function Add-FoundryUsageToInventory {
         }
     }
 
-    ,[object[]]$rows
+    [object[]]$rows
 }
 
 function Test-FoundryDiagnosticSetting {

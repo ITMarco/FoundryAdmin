@@ -68,7 +68,7 @@ function Add-FoundryRiskToInventory {
         }
     }
 
-    ,[object[]]@($Inventory)
+    [object[]]@($Inventory)
 }
 
 function Get-FoundryAlert {
@@ -198,5 +198,5 @@ function Get-FoundryAlert {
 
     # Critical first - a scheduled run should lead with what is on fire.
     $order = @{ 'Critical' = 0; 'Warning' = 1; 'Info' = 2 }
-    ,[object[]]@($out | Sort-Object @{ Expression = { $order[$_.Severity] } }, Category, DeploymentName)
+    [object[]]@($out | Sort-Object @{ Expression = { $order[$_.Severity] } }, Category, DeploymentName)
 }

@@ -1,6 +1,6 @@
 @{
     RootModule        = 'FoundryAdmin.psm1'
-    ModuleVersion     = '0.9.0'
+    ModuleVersion     = '1.0.0'
     GUID              = 'b7e4c2a1-5d3f-4a8e-9c1b-2f6d8a4e7c30'
     Author            = 'Claudeviool'
     CompanyName       = 'Community'
@@ -22,7 +22,10 @@
         'New-FoundryCancellation','Stop-FoundryOperation','Test-FoundryCancelled',
         'Get-FoundryRestStats','Invoke-FoundryRest','Get-FoundryLogBuffer','Get-FoundryLogPath',
         'Write-FoundryLog','Write-FoundryAudit','Get-FoundrySettings','Save-FoundrySettings',
-        'Get-FoundrySubscriptionList','Test-FoundryDiagnosticSetting','Show-FoundryAdmin'
+        'Get-FoundrySubscriptionList','Test-FoundryDiagnosticSetting','Show-FoundryAdmin',
+        'New-FoundryDeployment','Get-FoundryRegion','Import-FoundryGui',
+        'ConvertTo-FoundryGridRow','Select-FoundryGridFilter','Get-FoundryGridSummary',
+        'Format-FoundryTokenCount','Get-FoundryRiskRank'
     )
     CmdletsToExport   = @()
     VariablesToExport = @()
@@ -30,6 +33,6 @@
     PrivateData = @{ PSData = @{
         Tags         = @('Azure','AI','Foundry','OpenAI','Governance','Inventory')
         LicenseUri   = ''
-        ReleaseNotes = 'Phase 1: tenant inventory, retirement risk, token usage, alerts, export, audit log.'
+        ReleaseNotes = 'GUI (Manage LLMs / Add LLM) plus the tenant inventory, risk, usage, alert and audit engine.'
     }}
 }

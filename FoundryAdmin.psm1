@@ -21,6 +21,8 @@ $loadOrder = @(
     'Private/Core.Metrics.ps1'
     'Private/Core.Alerts.ps1'
     'Private/Core.Write.ps1'
+    'Private/Core.Deploy.ps1'
+    'Private/Core.View.ps1'
 )
 
 foreach ($rel in $loadOrder) {
@@ -32,6 +34,21 @@ foreach ($rel in $loadOrder) {
 # Public cmdlets - load whatever is present so the module survives a partial deployment.
 Get-ChildItem -Path (Join-Path $script:ModuleRoot 'Public') -Filter '*.ps1' -ErrorAction SilentlyContinue |
     Sort-Object Name | ForEach-Object { . $_.FullName }
+
+function Import-FoundryGui {
+    <#
+        Loads the WinForms layer on demand. Kept out of module import so FoundryAdmin
+        imports cleanly on Server Core / Linux, where System.Windows.Forms does not exist.
+    #>
+    [CmdletBinding()]
+    param()
+    if ($script:GuiLoaded) { return }
+    foreach ($f in @('Gui/Gui.Common.ps1', 'Gui/Gui.Manage.ps1', 'Gui/Gui.Edit.ps1', 'Gui/Gui.Add.ps1')) {
+        $p = Join-Path $script:ModuleRoot $f
+        if (Test-Path -LiteralPath $p) { . $p } else { throw "Missing GUI component: $f" }
+    }
+    $script:GuiLoaded = $true
+}
 
 # Start a diagnostic log as soon as the module is imported, so nothing is lost.
 Initialize-FoundryLog | Out-Null
@@ -47,6 +64,14 @@ Export-ModuleMember -Function @(
     'Get-FoundryAlert'
 
     # catalog
+    'New-FoundryDeployment'
+    'Get-FoundryRegion'
+    'ConvertTo-FoundryGridRow'
+    'Select-FoundryGridFilter'
+    'Get-FoundryGridSummary'
+    'Format-FoundryTokenCount'
+    'Get-FoundryRiskRank'
+    'Import-FoundryGui'
     'Get-FoundryDeployableModel'
     'Get-FoundryModelIndex'
     'Get-FoundryNewerVersion'
