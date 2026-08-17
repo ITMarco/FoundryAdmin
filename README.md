@@ -1,0 +1,138 @@
+# FoundryAdmin
+
+Inventory, govern and deploy Microsoft Foundry / Azure OpenAI models across an Azure tenant.
+
+Free to use and modify (MIT). Provided as-is.
+
+---
+
+## Status — Phase 1 (engine) complete and tested
+
+| Capability | State |
+|---|---|
+| Tenant-wide inventory of every model deployment | Done, 41 tests green |
+| Retirement risk (30-day warning) | Done |
+| Token usage + throttling headroom | Done |
+| Alerts, health report (CSV + HTML) | Done |
+| Export for chargeback/audit | Done |
+| Append-only audit log of changes | Done |
+| Write ops (capacity, tags, keys, RBAC, delete) | Done, `-WhatIf` + read-only brake |
+| **Multi-tab GUI (Manage LLMs / Add LLM)** | **Phase 2 — not in this drop** |
+
+Everything below works today from the console and from Task Scheduler.
+
+---
+
+## Install
+
+```powershell
+Install-Module Az.Accounts, Az.Resources, Az.CognitiveServices -Scope CurrentUser
+Import-Module .\FoundryAdmin\FoundryAdmin.psd1
+Connect-AzAccount
+```
+
+## The three things it answers
+
+### 1. What LLMs exist in my tenant, and who owns them?
+
+```powershell
+$inv = Get-FoundryInventory -IncludeRisk -IncludeUsage -UsageHours 168
+$inv | Format-Table DeploymentName, ModelName, Capacity, Owner, CostCenter, RiskLevel
+$inv | Export-FoundryInventory -Path .\inventory.csv -UseCultureDelimiter
+```
+
+### 2. What is about to break?
+
+```powershell
+$r = Get-FoundryHealthReport -OutputPath C:\Reports -AsHtml
+"$($r.Critical) critical, $($r.Warning) warning, $($r.Retiring) retiring soon"
+```
+
+### 3. Run it daily and tell me only when it matters
+
+```powershell
+# Save as Check-Foundry.ps1, point Task Scheduler at it
+Import-Module FoundryAdmin
+Connect-AzAccount -Identity          # or a service principal
+$r = Get-FoundryHealthReport -OutputPath D:\FoundryReports -AsHtml
+if ($r.Critical -gt 0) { exit 2 }
+if ($r.Warning  -gt 0) { exit 1 }
+exit 0
+```
+
+---
+
+## About "running out of tokens"
+
+**TPM quota is a rate limit, not a pool.** You do not run out at month end — you get
+throttled (HTTP 429) when your per-minute rate exceeds the deployment's capacity.
+
+So the tool reports two different things:
+
+- **`TokensUsed`** — total consumed over the window. The cost/chargeback question.
+- **`QuotaUsedPercent`** — observed peak TPM against the deployment ceiling. The
+  *throttling risk* question, and the one worth alerting on.
+
+Azure Monitor keeps metrics for **93 days**. For longer history you need a diagnostic
+setting exporting to Log Analytics — `Test-FoundryDiagnosticSetting` tells you whether
+an account has one.
+
+## About "owner"
+
+Azure has **no owner concept** for Cognitive Services accounts or deployments. Ownership
+here is a tag convention this tool owns: `Owner`, `OwnerId`, `CostCenter`. Deployment
+tags override account tags. Use `Set-FoundryOwnerTag` to maintain them, and
+`Get-FoundryRoleAssignment` to see who actually has *access* (a different question).
+
+## About model versions
+
+`Get-FoundryNewerVersion` tells you a newer version of a deployed model exists.
+**Auto-update is deliberately not implemented** — silently moving a production
+deployment to a new model version changes output quality, latency and cost without
+anyone approving it. Choose the new version explicitly.
+
+---
+
+## Safety
+
+```powershell
+Set-FoundryReadOnly -Enabled $true      # global brake; every write refuses and is audited
+Set-FoundryDeploymentCapacity -Row $row -Capacity 50 -WhatIf
+```
+
+- Every mutating cmdlet supports `-WhatIf` / `-Confirm`.
+- `Remove-FoundryDeployment` requires the deployment name typed back via `-Confirmation`.
+- `New-FoundryApiKey` rotates a key on the **account** — it breaks every application using
+  that key across all its deployments, with no grace period. Rotate key2 while apps use
+  key1, then swap.
+- Key material is never written to the log, the audit file, or settings.
+
+## Files it writes
+
+```
+%APPDATA%\FoundryAdmin\
+    settings.json                       defaults (never secrets)
+    audit.csv                           append-only record of every change
+    logs\foundryadmin-<timestamp>.log   per-run diagnostics
+```
+
+## Permissions
+
+| To do this | You need |
+|---|---|
+| Inventory | Reader on the subscriptions |
+| Token usage | Monitoring Reader (degrades gracefully without it) |
+| Capacity / tags | Contributor on the resource |
+| Regenerate keys | Cognitive Services Contributor |
+| Assign roles | User Access Administrator or Owner |
+
+Missing rights never crash the scan — the affected columns are simply empty.
+
+## Tests
+
+```powershell
+pwsh -File .\Tests\Test-Engine.ps1     # 41 tests, no Azure needed
+```
+
+The harness stubs `Invoke-AzRestMethod` and simulates a two-subscription tenant, so the
+whole pipeline runs offline.

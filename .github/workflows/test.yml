@@ -1,0 +1,51 @@
+name: tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  engine-tests:
+    name: Engine tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The engine is deliberately Azure-free and GUI-free in tests: Invoke-AzRestMethod is
+      # stubbed and a two-subscription tenant is simulated, so this runs on Linux too.
+      - name: Run engine tests
+        shell: pwsh
+        run: ./Tests/Test-Engine.ps1
+
+  script-analysis:
+    name: PSScriptAnalyzer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck
+      - name: Analyse
+        shell: pwsh
+        run: |
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error,Warning `
+                 -ExcludeRule PSUseShouldProcessForStateChangingFunctions,PSAvoidUsingWriteHost
+          if ($r) { $r | Format-Table -AutoSize | Out-String | Write-Host; exit 1 }
+          Write-Host 'No findings.'
+
+  manifest:
+    name: Manifest validity
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $m = Test-ModuleManifest ./FoundryAdmin.psd1
+          "Module $($m.Name) $($m.Version) - $($m.ExportedFunctions.Count) exported functions"
