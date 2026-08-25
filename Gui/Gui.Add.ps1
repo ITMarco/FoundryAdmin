@@ -87,6 +87,31 @@ function New-FoundryAddTab {
     $txtOwner = New-Object System.Windows.Forms.TextBox
     Add-Row -Label 'Owner' -Control $txtOwner -Hint "Applied as the 'Owner' tag - Azure has no owner field."
 
+    # ---- optional Foundry project ----------------------------------------------------
+    # A project is a child of the account. Creating one also needs
+    # properties.allowProjectManagement = $true on the account, which New-FoundryDeployment
+    # patches and then verifies - the Az cmdlets do not expose that flag.
+    $chkProject = New-Object System.Windows.Forms.CheckBox
+    $chkProject.Text = 'Create a Foundry project on this resource'
+    $chkProject.AutoSize = $true
+    Add-Row -Label 'Project' -Control $chkProject `
+            -Hint 'Off by default. A project groups agents, files and evaluations, and gives an Entra-only project endpoint.'
+
+    $txtProject = New-Object System.Windows.Forms.TextBox
+    $txtProject.Enabled = $false
+    Add-Row -Label 'Project name' -Control $txtProject `
+            -Hint 'Leave blank to use "<resource>-project".'
+
+    # Only meaningful when the box is ticked, and it prefills from the resource name so
+    # the common case needs no typing.
+    $chkProject.Add_CheckedChanged({
+        $t = $script:AddTab
+        $t.ProjectName.Enabled = [bool]$t.CreateProject.Checked
+        if ($t.CreateProject.Checked -and -not $t.ProjectName.Text.Trim() -and $t.Resource.Text.Trim()) {
+            $t.ProjectName.Text = "$($t.Resource.Text.Trim())-project"
+        }
+    })
+
     # ---- Anthropic provider data ---------------------------------------------------
     $grpAnthropic = New-Object System.Windows.Forms.GroupBox
     $grpAnthropic.Text = 'Anthropic provider data (required for Claude models)'
@@ -159,9 +184,12 @@ function New-FoundryAddTab {
         Sub = $cboSub; Resource = $txtResource; Rg = $cboRg; Region = $cboRegion
         Model = $cboModel; Deployment = $txtDeployment; Sku = $cboSku; Capacity = $numCapacity
         Cost = $txtCost; Owner = $txtOwner
+        CreateProject = $chkProject; ProjectName = $txtProject
         Anthropic = $grpAnthropic; Org = $txtOrg; Country = $txtCountry; Industry = $cboIndustry
         BtnDeploy = $btnDeploy; Status = $lblStatus; Progress = $progress
         Job = $null; Suppress = $false
+        CatalogJob = $null; CatalogPoller = $null; CatalogDeadline = $null
+        CatalogGeneration = 0; CatalogGenerationRunning = 0
     }
 
     # See the note in Gui.Manage.ps1: these handlers fire after this builder returns, so
@@ -172,37 +200,114 @@ function New-FoundryAddTab {
     #  Behaviour
     # =============================================================================
 
+    # -----------------------------------------------------------------------------
+    #  Loading the model catalog
+    #
+    #  A region's model list is a PAGED ARM query - up to 100 sequential requests, each
+    #  with its own retry and backoff. Run on the UI thread it froze the window solid for
+    #  as long as that took, which is indistinguishable from a crash: the previous version
+    #  did exactly that and the report was "it locks up loading the models".
+    #
+    #  So: background runspace, progress per page, and switching region while a load is in
+    #  flight cancels it rather than queueing behind it. A generation counter drops the
+    #  result of a load whose region is no longer selected - otherwise a slow first region
+    #  can overwrite the models of the one you switched to.
+    # -----------------------------------------------------------------------------
     $loadModels = {
-        $sub = $script:AddTab.Sub.SelectedItem
-        $region = $script:AddTab.Region.SelectedItem
+        $t = $script:AddTab
+        $sub = $t.Sub.SelectedItem
+        $region = $t.Region.SelectedItem
         if (-not $sub -or -not $region) { return }
 
-        $script:AddTab.Status.Text = "Loading models for $($region.Display)..."
-        $script:AddTab.Page.Refresh()
+        # Cancel anything already running: the user has moved on.
+        if ($t.CatalogJob) {
+            Stop-FoundryOperation -Cancellation $t.CatalogJob.Sync.Cancel -Reason 'Region changed' | Out-Null
+            $t.CatalogJob = $null
+        }
+        if ($t.CatalogPoller) {
+            try { $t.CatalogPoller.Stop(); $t.CatalogPoller.Dispose() } catch { }
+            $t.CatalogPoller = $null
+        }
 
-        try {
-            $models = Get-FoundryDeployableModel -Context $script:AddTab.State.Context `
-                        -SubscriptionId $sub.SubscriptionId -Location $region.Location
+        $t.CatalogGeneration = [int]$t.CatalogGeneration + 1
+        $generation = $t.CatalogGeneration
 
-            $script:AddTab.Suppress = $true
-            $script:AddTab.Model.Items.Clear()
-            foreach ($m in @($models)) { [void]$script:AddTab.Model.Items.Add($m) }
-            $script:AddTab.Suppress = $false
+        $t.Suppress = $true
+        $t.Model.Items.Clear()
+        $t.Sku.Items.Clear()
+        $t.Suppress = $false
+        $t.BtnDeploy.Enabled = $false
+        $t.Status.Text = "Loading models for $($region.Display)..."
 
-            if ($script:AddTab.Model.Items.Count -gt 0) {
-                $script:AddTab.Model.SelectedIndex = 0
-                $script:AddTab.Status.Text = "$($script:AddTab.Model.Items.Count) deployable models in $($region.Display)."
+        $body = {
+            param($Context, $Arguments, $Sync)
+            $Sync.Status = "Reading the model catalog for $($Arguments.Location)..."
+            Get-FoundryDeployableModel -Context $Context `
+                -SubscriptionId $Arguments.SubscriptionId -Location $Arguments.Location `
+                -Cancellation $Sync.Cancel `
+                -Progress { param($Page, $SoFar) $Sync.Status = "Reading the model catalog - page $Page, $SoFar entries so far..." }
+        }
+
+        $t.CatalogJob = Start-FoundryUiJob -Body $body -Context $t.State.Context `
+                        -Arguments @{ SubscriptionId = $sub.SubscriptionId; Location = $region.Location } `
+                        -ModulePath $t.State.ModulePath
+        $t.CatalogGenerationRunning = $generation
+        $t.CatalogDeadline = ([datetime]::UtcNow).AddSeconds(180)
+
+        $poller = New-Object System.Windows.Forms.Timer
+        $poller.Interval = 250
+        $poller.Add_Tick({
+            $t = $script:AddTab
+            if (-not $t -or -not $t.CatalogJob) { $this.Stop(); $this.Dispose(); return }
+
+            if ($t.CatalogJob.Sync.Status) { $t.Status.Text = [string]$t.CatalogJob.Sync.Status }
+            Sync-FoundryLogWindow
+
+            $finished = Test-FoundryUiJob -Job $t.CatalogJob
+            $expired = ([datetime]::UtcNow -gt $t.CatalogDeadline)
+            if (-not $finished -and -not $expired) { return }
+
+            $this.Stop(); $this.Dispose()
+            $t.CatalogPoller = $null
+
+            if ($finished) { $outcome = Complete-FoundryUiJob -Job $t.CatalogJob }
+            else {
+                Stop-FoundryOperation -Cancellation $t.CatalogJob.Sync.Cancel -Reason 'Timed out' | Out-Null
+                $outcome = [PSCustomObject]@{ Result = $null; Error = 'The model catalog did not answer within 180 seconds.' }
+            }
+
+            $wasGeneration = $t.CatalogGenerationRunning
+            $t.CatalogJob = $null
+            $t.BtnDeploy.Enabled = $true
+
+            # The region changed while this was in flight - its models are not wanted.
+            if ($wasGeneration -ne $t.CatalogGeneration) { return }
+
+            if ($outcome.Error) {
+                $t.Status.Text = "Could not load models: $($outcome.Error)"
+                Write-FoundryLog -Message "Model catalog load failed: $($outcome.Error)" -Level ERROR | Out-Null
+                return
+            }
+
+            $models = @($outcome.Result)
+            $regionName = if ($t.Region.SelectedItem) { $t.Region.SelectedItem.Display } else { 'this region' }
+
+            $t.Suppress = $true
+            $t.Model.Items.Clear()
+            foreach ($m in $models) { [void]$t.Model.Items.Add($m) }
+            $t.Suppress = $false
+
+            if ($t.Model.Items.Count -gt 0) {
+                $t.Model.SelectedIndex = 0
+                $t.Status.Text = "$($t.Model.Items.Count) deployable models in $regionName."
             }
             else {
-                $script:AddTab.Sku.Items.Clear()
-                $script:AddTab.Status.Text = "No deployable models in $($region.Display)."
+                $t.Sku.Items.Clear()
+                $t.Status.Text = "No deployable models in $regionName."
             }
-        }
-        catch {
-            $script:AddTab.Suppress = $false
-            $script:AddTab.Status.Text = "Could not load models: $($_.Exception.Message)"
-            Write-FoundryLog -Message "Model catalog load failed: $($_.Exception.Message)" -Level ERROR | Out-Null
-        }
+        })
+        $t.CatalogPoller = $poller
+        $poller.Start()
     }
 
     $tab | Add-Member -NotePropertyName LoadModels -NotePropertyValue $loadModels -Force
@@ -309,6 +414,8 @@ function New-FoundryAddTab {
             OrganizationName = $script:AddTab.Org.Text.Trim()
             CountryCode      = $script:AddTab.Country.Text.Trim()
             Industry         = [string]$script:AddTab.Industry.SelectedItem
+            CreateProject    = [bool]$script:AddTab.CreateProject.Checked
+            ProjectName      = $script:AddTab.ProjectName.Text.Trim()
         }
 
         $script:AddTab.BtnDeploy.Enabled = $false

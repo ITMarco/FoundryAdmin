@@ -18,6 +18,69 @@
 #      with allowprojectmanagement set to true".
 # =====================================================================================
 
+function Get-RequiredProviderField {
+    <#
+    .SYNOPSIS
+        Works out which provider fields ARM is complaining about, from a failed
+        deployment response.
+
+    .DESCRIPTION
+        Anthropic models answer a missing or malformed properties.modelProviderData with
+        HTTP 400 InvalidModelProviderData. The message wording is not contractual, so
+        this reads it defensively: parse as JSON when possible, fall back to the raw
+        text, and look for the field names we actually know how to supply. Returns an
+        empty array when the failure is about something else, which is the signal to the
+        caller to report the raw ARM error instead of guessing.
+
+        Never throws: it runs inside an error path, and an exception here would replace
+        a useful Azure message with a useless one.
+    #>
+    [CmdletBinding()]
+    param([string]$ResponseContent)
+
+    $known = @{
+        organizationName = 'organizationName (your organisation name)'
+        countryCode      = 'countryCode (2-letter ISO country code)'
+        industry         = 'industry (one of the accepted industry values)'
+    }
+
+    $found = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($ResponseContent)) { return $found.ToArray() }
+
+    try {
+        $text = $ResponseContent
+        $code = ''
+
+        # Prefer the structured message; fall back to the raw body if it is not JSON.
+        try {
+            $json = $ResponseContent | ConvertFrom-Json -ErrorAction Stop
+            $code = [string]$json.error.code
+            if ($json.error.message) { $text = [string]$json.error.message }
+        }
+        catch { }
+
+        $isProviderError = ($code -match 'ModelProviderData') -or
+                           ($text -match 'modelProviderData') -or
+                           ($text -match 'provider data')
+
+        foreach ($k in $known.Keys) {
+            # Word-boundary match so "industry" inside another word does not count.
+            if ($text -match "\b$([regex]::Escape($k))\b") { [void]$found.Add($known[$k]) }
+        }
+
+        # ARM sometimes names the block without naming the fields. Asking for all three
+        # is better than asking for none - they are always supplied together anyway.
+        if ($found.Count -eq 0 -and $isProviderError) {
+            foreach ($k in @('organizationName', 'countryCode', 'industry')) { [void]$found.Add($known[$k]) }
+        }
+    }
+    catch {
+        return @()
+    }
+
+    return $found.ToArray()
+}
+
 function New-FoundryDeployment {
     <#
     .SYNOPSIS
@@ -55,6 +118,13 @@ function New-FoundryDeployment {
 
     if (-not (Assert-FoundryWritable -Action 'Deploy' -Target "$ResourceName/$DeploymentName")) { return }
     if (-not $PSCmdlet.ShouldProcess("$ResourceName/$DeploymentName", "Deploy $ModelName")) { return }
+
+    # The resource group and the account are created with Az cmdlets that take
+    # -ResourceGroupName and -Name, so they land in whatever subscription the CONTEXT
+    # points at - NOT necessarily the $SubscriptionId asked for. Unbound, picking a
+    # different subscription in the dropdown would quietly create everything in the
+    # wrong one. Bind the context first, and let it fail loudly if it cannot.
+    $Context = Get-FoundrySubscriptionContext -Context $Context -SubscriptionId $SubscriptionId
 
     function Report {
         param([string]$Text, [string]$Level = 'INFO')
@@ -167,7 +237,8 @@ function New-FoundryDeployment {
         $put = Invoke-FoundryRest -Path $depUrl -Method PUT -Payload $body -Context $Context -Cancellation $Cancellation
 
         if (-not $put.Success) {
-            $required = Get-RequiredProviderField -ResponseContent $put.Content
+            # @() so an empty return does not unroll to $null before .Count is read.
+            $required = @(Get-RequiredProviderField -ResponseContent $put.Content)
             if ($required.Count -gt 0) {
                 throw "Model '$ModelName' needs extra provider information before Azure will deploy it: $($required -join ', ').`r`n`r`nARM said: $($put.Content)"
             }
@@ -201,31 +272,11 @@ function New-FoundryDeployment {
     if ($CreateProject) {
         if ([string]::IsNullOrWhiteSpace($ProjectName)) { $ProjectName = "$ResourceName-project" }
 
-        $acctUrl = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.CognitiveServices/accounts/$ResourceName`?api-version=$AnthropicApiVersion"
-        $acctGet = Invoke-FoundryRest -Path $acctUrl -Method GET -Context $Context -Cancellation $Cancellation
-        $mgmtOn = $false
-        if ($acctGet.Success) { $mgmtOn = [bool]$acctGet.Json.properties.allowProjectManagement }
-
-        if (-not $mgmtOn) {
-            Report 'Enabling project management on the resource...'
-            $patch = Invoke-FoundryRest -Path $acctUrl -Method PATCH `
-                        -Payload (@{ properties = @{ allowProjectManagement = $true } } | ConvertTo-Json -Depth 5) `
-                        -Context $Context -Cancellation $Cancellation
-            if (-not $patch.Success) {
-                throw "Could not enable project management on '$ResourceName' (HTTP $($patch.StatusCode)). Projects cannot be created until it is true.`r`n$($patch.Content)"
-            }
-
-            # Verify: a silent failure here surfaces later as a confusing project error.
-            for ($i = 1; $i -le 12; $i++) {
-                Start-Sleep -Seconds 5
-                $v = Invoke-FoundryRest -Path $acctUrl -Method GET -Context $Context -Cancellation $Cancellation
-                if ($v.Success -and [bool]$v.Json.properties.allowProjectManagement) { $mgmtOn = $true; break }
-            }
-            if (-not $mgmtOn) {
-                throw "Enabled project management on '$ResourceName' but Azure still reports it false after 60s. Wait a minute and retry."
-            }
-            Report 'Project management enabled.' 'OK'
-        }
+        # One implementation, shared with the Enable button in the edit dialog.
+        $accountId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.CognitiveServices/accounts/$ResourceName"
+        Enable-FoundryProjectManagement -Context $Context -AccountId $accountId `
+            -SubscriptionId $SubscriptionId -ApiVersion $AnthropicApiVersion `
+            -StatusSink $StatusSink -Cancellation $Cancellation -Confirm:$false | Out-Null
 
         $projPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.CognitiveServices/accounts/$ResourceName/projects/$ProjectName"
         $projUrl = "$projPath`?api-version=$ProjectApiVersion"

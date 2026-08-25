@@ -1,11 +1,30 @@
-@echo off
-REM Double-click this to start FoundryAdmin.
-REM Uses Windows PowerShell 5.1 in STA, which is what WinForms wants.
-setlocal
-cd /d "%~dp0"
-powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File "%~dp0Start-FoundryAdmin.ps1" %*
-if errorlevel 1 (
-  echo.
-  echo FoundryAdmin exited with an error. See the messages above.
-  pause
-)
+MIT License
+
+Copyright (c) 2026 Claudeviool
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+THIRD-PARTY NOTICES
+
+This module calls the Azure PowerShell modules (Az.Accounts, Az.Resources,
+Az.CognitiveServices), which are licensed by Microsoft under the MIT License and
+are NOT redistributed with this software. Install them separately:
+
+    Install-Module Az.Accounts, Az.Resources, Az.CognitiveServices -Scope CurrentUser

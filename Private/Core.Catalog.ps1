@@ -28,6 +28,7 @@ function Get-FoundryRegionCatalog {
         [Parameter(Mandatory = $true)][string]$Location,
         [string]$ApiVersion = '2024-10-01',
         $Cancellation,
+        [scriptblock]$Progress,
         [switch]$Force
     )
 
@@ -38,7 +39,7 @@ function Get-FoundryRegionCatalog {
 
     $rows = Invoke-FoundryRestPaged `
         -Path "/subscriptions/$SubscriptionId/providers/Microsoft.CognitiveServices/locations/$Location/models?api-version=$ApiVersion" `
-        -Context $Context -Cancellation $Cancellation
+        -Context $Context -Cancellation $Cancellation -Progress $Progress
 
     $script:CatalogCache[$key] = $rows
     [object[]]$rows
@@ -163,11 +164,12 @@ function Get-FoundryDeployableModel {
         [switch]$ExcludeRetiring,
         [string]$ApiVersion = '2024-10-01',
         $Cancellation,
+        [scriptblock]$Progress,
         [datetime]$Now = [DateTime]::Now
     )
 
     $raw = Get-FoundryRegionCatalog -Context $Context -SubscriptionId $SubscriptionId -Location $Location `
-                                    -ApiVersion $ApiVersion -Cancellation $Cancellation
+                                    -ApiVersion $ApiVersion -Cancellation $Cancellation -Progress $Progress
 
     $candidates = New-Object System.Collections.Generic.List[object]
 

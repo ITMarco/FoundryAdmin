@@ -17,6 +17,48 @@ function global:Invoke-AzRestMethod {
         )} | ConvertTo-Json -Depth 10) }
     }
 
+    # ---- account (project management flag) --------------------------------------------
+    if ($u -match '/providers/Microsoft\.CognitiveServices/accounts/[^/?]+\?api-version') {
+        $acctName = ([regex]::Match($u, '/accounts/([^/?]+)')).Groups[1].Value
+        if (-not $global:ProjectMgmt) { $global:ProjectMgmt = @{} }
+        if (-not $global:ProjectMgmt.ContainsKey($acctName)) { $global:ProjectMgmt[$acctName] = $false }
+
+        if ($Method -eq 'PATCH') {
+            if ($global:PatchFails) { return [PSCustomObject]@{ StatusCode = 403; Headers = @(); Content = '{"error":{"code":"AuthorizationFailed"}}' } }
+            # Azure accepts the PATCH before the property flips. Model that: the flag only
+            # becomes true after $global:ProjectMgmtDelay further reads.
+            $global:ProjectMgmtPending = [int]$global:ProjectMgmtDelay
+            if ($global:ProjectMgmtPending -le 0) { $global:ProjectMgmt[$acctName] = $true }
+            return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = '{}' }
+        }
+
+        if ($global:ProjectMgmtPending -gt 0) {
+            $global:ProjectMgmtPending--
+            if ($global:ProjectMgmtPending -le 0) { $global:ProjectMgmt[$acctName] = $true }
+        }
+        return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{
+            id = "/subscriptions/sub-aaa/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/$acctName"
+            kind = 'AIServices'
+            properties = @{ allowProjectManagement = $global:ProjectMgmt[$acctName] }
+        } | ConvertTo-Json -Depth 5) }
+    }
+
+    # ---- account keys ---------------------------------------------------------------
+    # Deliberately answers ONLY for the fully-qualified resource id. A call that relies
+    # on the context's subscription would not reach here at all, which is the point.
+    if ($u -match '/listKeys\?') {
+        if ($u -notmatch '^/subscriptions/[^/]+/') { throw "listKeys called without a subscription in the path: $u" }
+        return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{
+            key1 = 'PRIMARY-KEY-AAAA'; key2 = 'SECONDARY-KEY-BBBB' } | ConvertTo-Json) }
+    }
+    if ($u -match '/regenerateKey\?') {
+        if ($u -notmatch '^/subscriptions/[^/]+/') { throw "regenerateKey called without a subscription in the path: $u" }
+        $which = if ($Payload -match 'Key2') { 'Key2' } else { 'Key1' }
+        $k1 = if ($which -eq 'Key1') { 'ROTATED-KEY-1111' } else { 'PRIMARY-KEY-AAAA' }
+        $k2 = if ($which -eq 'Key2') { 'ROTATED-KEY-2222' } else { 'SECONDARY-KEY-BBBB' }
+        return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{ key1 = $k1; key2 = $k2 } | ConvertTo-Json) }
+    }
+
     # ---- resource graph -------------------------------------------------------------
     if ($u -match 'Microsoft.ResourceGraph/resources') {
         return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{ data = @(
@@ -69,6 +111,20 @@ function global:Invoke-AzRestMethod {
     # ---- model catalog ---------------------------------------------------------------
     if ($u -match '/locations/([^/]+)/models') {
         $region = $matches[1]
+
+        # Optional extra pages, so paging, progress reporting and cancellation can be
+        # exercised. $global:CatalogPages = 3 makes the first two answers carry a
+        # nextLink; real regions genuinely page.
+        if ($global:CatalogPages -gt 1) {
+            $pageNo = 1
+            if ($u -match '[?&]fakepage=(\d+)') { $pageNo = [int]$matches[1] }
+            if ($pageNo -lt $global:CatalogPages) {
+                $next = "https://management.azure.com/subscriptions/sub-aaa/providers/Microsoft.CognitiveServices/locations/$region/models?api-version=2024-10-01&fakepage=$($pageNo + 1)"
+                return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{
+                    value = @(); nextLink = $next } | ConvertTo-Json -Depth 5) }
+            }
+        }
+
         return [PSCustomObject]@{ StatusCode = 200; Headers = @(); Content = (@{ value = @(
             @{ kind = 'OpenAI'; model = @{ format = 'OpenAI'; name = 'gpt-4o-mini'; version = '2024-07-18'
                  lifecycleStatus = 'GenerallyAvailable'; isDefaultVersion = $true
@@ -78,10 +134,16 @@ function global:Invoke-AzRestMethod {
                  lifecycleStatus = 'GenerallyAvailable'; isDefaultVersion = $false
                  capabilities = @{ inference = 'true' }
                  skus = @(@{ name = 'GlobalStandard'; capacity = @{ minimum = 1; maximum = 5000; step = 1; default = 10 } }) } },
-            # retires in 14 days -> Warning, and inside the 30-day window
+            # Retires in 14 days -> Warning, inside the 30-day window but outside the
+            # 7-day critical band.
+            #
+            # RELATIVE to today, deliberately. This was a hardcoded '2026-08-31' and the
+            # suite went red on its own the day that date came within seven days: the
+            # fixture had quietly changed meaning while the code was still correct. A
+            # date-based fixture has to be expressed as an offset, or it rots.
             @{ kind = 'OpenAI'; model = @{ format = 'OpenAI'; name = 'gpt-35-turbo'; version = '0301'
                  lifecycleStatus = 'Deprecating'
-                 deprecation = @{ inference = '2026-08-31T00:00:00Z' }
+                 deprecation = @{ inference = ([DateTime]::UtcNow.AddDays(14).ToString('yyyy-MM-ddTHH:mm:ssZ')) }
                  capabilities = @{ inference = 'true' }
                  skus = @(@{ name = 'Standard'; capacity = @{ minimum = 1; maximum = 100; step = 1; default = 1 } }) } },
             @{ kind = 'AIServices'; model = @{ format = 'Anthropic'; name = 'claude-opus-5'; version = '1'

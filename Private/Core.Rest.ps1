@@ -215,7 +215,10 @@ function Invoke-FoundryRestPaged {
         [Parameter(Mandatory = $true)][string]$Path,
         $Context,
         $Cancellation,
-        [int]$MaxPages = 100
+        [int]$MaxPages = 100,
+        # Called once per page. A region catalog can run to many pages, and without this
+        # the caller has nothing to show for the wait.
+        [scriptblock]$Progress
     )
 
     $all = New-Object System.Collections.Generic.List[object]
@@ -229,6 +232,7 @@ function Invoke-FoundryRestPaged {
             break
         }
         if (Test-FoundryCancelled -Cancellation $Cancellation) { break }
+        if ($Progress) { & $Progress $page $all.Count }
 
         $r = if ($uri) {
             Invoke-FoundryRest -Uri $uri -Method GET -Context $Context -Cancellation $Cancellation

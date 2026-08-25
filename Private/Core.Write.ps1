@@ -42,6 +42,154 @@ function Assert-FoundryWritable {
     $true
 }
 
+function Enable-FoundryProjectManagement {
+    <#
+    .SYNOPSIS
+        Turns on properties.allowProjectManagement for a Foundry resource.
+
+    .DESCRIPTION
+        A Foundry project is a CHILD of the account, and Azure refuses to create one
+        unless the account is kind 'AIServices' AND has allowProjectManagement = true:
+
+            "Project can only be created under AIServices kind account with
+             allowProjectManagement set to true."
+
+        The flag is not exposed by any Az cmdlet, so it has to be PATCHed over ARM. The
+        PATCH returns 200 well before the property actually flips, so this polls until
+        Azure agrees rather than reporting success optimistically - a silent failure here
+        resurfaces later as the very error above, which is what makes it confusing.
+
+        Kind is checked first: on a non-AIServices account (a plain OpenAI account, say)
+        the flag will not help, and saying so beats a generic ARM rejection.
+
+    .OUTPUTS
+        $true when project management is on when this returns.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        $Context,
+        [Parameter(Mandatory = $true)][string]$AccountId,
+        [string]$AccountKind = '',
+        [string]$SubscriptionId = '',
+        [string]$ApiVersion = '2025-10-01-preview',
+        [int]$TimeoutSeconds = 90,
+        $StatusSink,
+        $Cancellation
+    )
+
+    function Say {
+        param([string]$Text, [string]$Level = 'INFO')
+        if ($StatusSink) { $StatusSink.Status = $Text }
+        Write-FoundryLog -Message $Text -Level $Level | Out-Null
+    }
+
+    $name = ($AccountId -split '/')[-1]
+
+    if ($AccountKind -and $AccountKind -ne 'AIServices') {
+        throw ("'$name' is kind '$AccountKind'. Foundry projects only exist on AIServices " +
+               "accounts, so enabling project management would not help. Create the model on " +
+               "an AIServices resource instead.")
+    }
+
+    $url = "$AccountId`?api-version=$ApiVersion"
+
+    $current = Invoke-FoundryRest -Path $url -Method GET -Context $Context -Cancellation $Cancellation
+    if ($current.Success -and [bool]$current.Json.properties.allowProjectManagement) {
+        Say "Project management is already enabled on '$name'." 'OK'
+        return $true
+    }
+
+    if (-not (Assert-FoundryWritable -Action 'EnableProjectManagement' -Target $name)) { return $false }
+    if (-not $PSCmdlet.ShouldProcess($name, 'Enable project management (allowProjectManagement = true)')) {
+        Write-FoundryAudit -Action 'EnableProjectManagement' -Target $name -Detail 'Not confirmed' `
+                           -Result 'Simulated' -Subscription $SubscriptionId
+        return $false
+    }
+
+    Say "Enabling project management on '$name'..." 'STEP'
+    $patch = Invoke-FoundryRest -Path $url -Method PATCH `
+                -Payload (@{ properties = @{ allowProjectManagement = $true } } | ConvertTo-Json -Depth 5) `
+                -Context $Context -Cancellation $Cancellation
+
+    if (-not $patch.Success) {
+        $detail = "HTTP $($patch.StatusCode): $($patch.Content)"
+        Write-FoundryAudit -Action 'EnableProjectManagement' -Target $name -Detail $detail `
+                           -Result 'Failed' -Subscription $SubscriptionId
+        throw "Could not enable project management on '$name' ($detail)"
+    }
+
+    # Poll until Azure reports it true. The PATCH is accepted long before it takes effect.
+    $deadline = ([datetime]::UtcNow).AddSeconds($TimeoutSeconds)
+    $on = $false
+    while (([datetime]::UtcNow) -lt $deadline) {
+        if (Test-FoundryCancelled -Cancellation $Cancellation) { throw 'Cancelled.' }
+        Start-Sleep -Seconds 5
+        $v = Invoke-FoundryRest -Path $url -Method GET -Context $Context -Cancellation $Cancellation
+        if ($v.Success -and [bool]$v.Json.properties.allowProjectManagement) { $on = $true; break }
+        Say "Waiting for Azure to apply the change on '$name'..."
+    }
+
+    if (-not $on) {
+        Write-FoundryAudit -Action 'EnableProjectManagement' -Target $name `
+                           -Detail "Still false after ${TimeoutSeconds}s" -Result 'Failed' -Subscription $SubscriptionId
+        throw ("Enabled project management on '$name' but Azure still reports it false after " +
+               "$TimeoutSeconds seconds. This sometimes just takes longer - wait a minute and try again.")
+    }
+
+    Write-FoundryAudit -Action 'EnableProjectManagement' -Target $name -Detail 'allowProjectManagement = true' `
+                       -Result 'Success' -Subscription $SubscriptionId
+    Say "Project management enabled on '$name'." 'OK'
+    $true
+}
+
+function Get-FoundrySubscriptionContext {
+    <#
+    .SYNOPSIS
+        Returns an Azure context bound to a specific subscription.
+
+    .DESCRIPTION
+        Most of this module addresses resources by their full resource id, which carries
+        its own subscription and therefore cannot drift. A few Az cmdlets - the ones that
+        take -ResourceGroupName and -Name - resolve the subscription from the CONTEXT
+        instead. In a tenant-wide tool the row being acted on is regularly in a different
+        subscription than the context, and the resulting error is
+        "resource group cannot be found", right after the grid displayed that very
+        resource group.
+
+        Where such a cmdlet is unavoidable, run it against the context this returns.
+
+        Set-AzContext changes the shared default context for the process, so the result
+        is passed explicitly as -DefaultProfile rather than relied on implicitly.
+    #>
+    [CmdletBinding()]
+    param(
+        $Context,
+        [Parameter(Mandatory = $true)][string]$SubscriptionId
+    )
+
+    if (-not $Context) { return $Context }
+
+    $current = ''
+    try { $current = [string]$Context.Subscription.Id } catch { }
+    if ($current -eq $SubscriptionId) { return $Context }
+
+    Write-FoundryLog -Message "Switching context from subscription $current to $SubscriptionId." -Level STEP | Out-Null
+    try {
+        $scoped = Set-AzContext -SubscriptionId $SubscriptionId -DefaultProfile $Context -ErrorAction Stop
+    }
+    catch {
+        throw ("Could not switch to subscription $SubscriptionId : $($_.Exception.Message). " +
+               "The signed-in account may not have access to it.")
+    }
+
+    $got = ''
+    try { $got = [string]$scoped.Subscription.Id } catch { }
+    if ($got -ne $SubscriptionId) {
+        throw "Asked for subscription $SubscriptionId but the context came back on '$got'."
+    }
+    $scoped
+}
+
 function Set-FoundryDeploymentCapacity {
     <#
     .SYNOPSIS
@@ -173,13 +321,29 @@ function Get-FoundryAccountKey {
         the key value never reaches the log or the settings file.
     #>
     [CmdletBinding()]
-    param($Context, [Parameter(Mandatory = $true)]$Row)
+    param(
+        $Context,
+        [Parameter(Mandatory = $true)]$Row,
+        [string]$ApiVersion = '2024-10-01',
+        $Cancellation
+    )
 
-    $keys = Get-AzCognitiveServicesAccountKey -ResourceGroupName $Row.ResourceGroup `
-                -Name $Row.AccountName -DefaultProfile $Context -ErrorAction Stop
+    # REST on the account's full resource id, NOT Get-AzCognitiveServicesAccountKey.
+    # That cmdlet takes -ResourceGroupName and -Name, so Azure resolves the account in
+    # whatever subscription the CONTEXT currently points at. This tool inventories the
+    # whole tenant, so the row being edited is regularly in a different subscription than
+    # the context - and the failure reads "resource group cannot be found", which is
+    # baffling right after the grid displayed that resource group. The resource id
+    # carries its own subscription, so this cannot drift.
+    $url = "$($Row.AccountId)/listKeys?api-version=$ApiVersion"
+    $r = Invoke-FoundryRest -Path $url -Method POST -Context $Context -Cancellation $Cancellation
+
+    if (-not $r.Success) {
+        throw "Could not read the keys for '$($Row.AccountName)' (HTTP $($r.StatusCode)): $($r.Content)"
+    }
 
     Write-FoundryLog -Message "Read keys for account '$($Row.AccountName)' (values not logged)." -Level INFO | Out-Null
-    [PSCustomObject]@{ Key1 = $keys.Key1; Key2 = $keys.Key2 }
+    [PSCustomObject]@{ Key1 = $r.Json.key1; Key2 = $r.Json.key2 }
 }
 
 function New-FoundryApiKey {
@@ -199,7 +363,9 @@ function New-FoundryApiKey {
     param(
         $Context,
         [Parameter(Mandatory = $true)]$Row,
-        [Parameter(Mandatory = $true)][ValidateSet('Key1', 'Key2')][string]$KeyName
+        [Parameter(Mandatory = $true)][ValidateSet('Key1', 'Key2')][string]$KeyName,
+        [string]$ApiVersion = '2024-10-01',
+        $Cancellation
     )
 
     $target = "account $($Row.AccountName) [$KeyName]"
@@ -212,21 +378,26 @@ function New-FoundryApiKey {
         return
     }
 
-    try {
-        $result = New-AzCognitiveServicesAccountKey -ResourceGroupName $Row.ResourceGroup `
-                    -Name $Row.AccountName -KeyName $KeyName -DefaultProfile $Context -Force -ErrorAction Stop
-    }
-    catch {
-        Write-FoundryAudit -Action 'RegenerateKey' -Target $target -Detail $_.Exception.Message -Result 'Failed' `
+    # Same reason as Get-FoundryAccountKey: the resource id carries its subscription,
+    # New-AzCognitiveServicesAccountKey -ResourceGroupName/-Name does not.
+    # ARM expects the key name lower-cased in the body.
+    $url = "$($Row.AccountId)/regenerateKey?api-version=$ApiVersion"
+    $body = @{ keyName = $KeyName } | ConvertTo-Json -Compress
+
+    $r = Invoke-FoundryRest -Path $url -Method POST -Payload $body -Context $Context -Cancellation $Cancellation
+
+    if (-not $r.Success) {
+        $detail = "HTTP $($r.StatusCode): $($r.Content)"
+        Write-FoundryAudit -Action 'RegenerateKey' -Target $target -Detail $detail -Result 'Failed' `
                            -Subscription $Row.SubscriptionId
-        throw
+        throw "Could not rotate $KeyName on '$($Row.AccountName)' ($detail)"
     }
 
     Write-FoundryAudit -Action 'RegenerateKey' -Target $target -Detail "$KeyName rotated" -Result 'Success' `
                        -Subscription $Row.SubscriptionId
     Write-FoundryLog -Message "$KeyName regenerated on '$($Row.AccountName)'. Update every client using it." -Level WARN | Out-Null
 
-    [PSCustomObject]@{ Key1 = $result.Key1; Key2 = $result.Key2; Rotated = $KeyName }
+    [PSCustomObject]@{ Key1 = $r.Json.key1; Key2 = $r.Json.key2; Rotated = $KeyName }
 }
 
 function Get-FoundryRoleAssignment {

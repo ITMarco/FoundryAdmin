@@ -92,7 +92,9 @@ function New-FoundryManageTab {
     $grid.RowHeadersVisible = $false
     $grid.AutoSizeColumnsMode = 'DisplayedCells'
     $grid.BackgroundColor = [System.Drawing.Color]::White
-    $grid.BorderStyle = 'SingleBorder'
+    # BorderStyle takes System.Windows.Forms.BorderStyle (None/FixedSingle/Fixed3D).
+    # 'SingleBorder' belongs to the DataGridView*BorderStyle enums, not this one.
+    $grid.BorderStyle = 'FixedSingle'
     $grid.EnableHeadersVisualStyles = $false
     $grid.ColumnHeadersDefaultCellStyle.Font = $script:UiFontBold
     $grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(243, 243, 243)
@@ -190,6 +192,21 @@ function New-FoundryManageTab {
 
         if ($outcome.Error) {
             Write-FoundryLog -Message "Inventory failed: $($outcome.Error)" -Level ERROR | Out-Null
+
+            # An expired session is not a bug in the scan, and saying "could not load
+            # inventory" for it sends people looking in the wrong place.
+            if (Test-FoundryAuthError -Message ([string]$outcome.Error)) {
+                $script:ManageTab.Status.Text = 'Your Azure session expired - sign in again.'
+                [System.Windows.Forms.MessageBox]::Show(
+                    'Your Azure session has expired.' + [Environment]::NewLine + [Environment]::NewLine +
+                    'Click "Switch account..." in the header to sign in again. If the browser ' +
+                    'lands on a page that cannot be reached, accept the offer of device code sign-in.',
+                    'Session expired',
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                return
+            }
+
             $script:ManageTab.Status.Text = 'Load failed - see the log for details.'
             [System.Windows.Forms.MessageBox]::Show($outcome.Error, 'Could not load inventory',
                 [System.Windows.Forms.MessageBoxButtons]::OK,

@@ -15,6 +15,12 @@ function Test-That {
 
 Import-Module (Join-Path $PSScriptRoot '..' 'FoundryAdmin.psm1') -Force
 
+# Retirement dates are offsets from today, never fixed strings: a fixed date quietly
+# changes what the fixture MEANS as time passes, and the suite fails while the code is
+# still correct.
+$warnOn = (Get-Date).Date.AddDays(14)
+$critOn = (Get-Date).Date.AddDays(3)
+
 $inv = @(
     [PSCustomObject]@{ DeploymentName='gpt-4o-mini'; ModelName='gpt-4o-mini'; ModelVersion='2024-07-18'
         ModelFormat='OpenAI'; SkuName='GlobalStandard'; Capacity=100; Owner='Jan Jansen'; CostCenter='CC-1000'
@@ -24,12 +30,12 @@ $inv = @(
     [PSCustomObject]@{ DeploymentName='legacy-model'; ModelName='gpt-35-turbo'; ModelVersion='0301'
         ModelFormat='OpenAI'; SkuName='Standard'; Capacity=10; Owner=''; CostCenter='CC-1000'
         AccountName='foundry-prod'; ResourceGroup='rg-prod'; Location='westeurope'; SubscriptionName='ICT Production'
-        RiskLevel='Warning'; RetiresOn=(Get-Date '2026-08-31'); DaysToRetirement=14; TokensUsed=980; QuotaUsedPercent=88.0
+        RiskLevel='Warning'; RetiresOn=$warnOn; DaysToRetirement=14; TokensUsed=980; QuotaUsedPercent=88.0
         ProvisioningState='Succeeded'; LifecycleStatus='Deprecating' }
     [PSCustomObject]@{ DeploymentName='claude-opus-5'; ModelName='claude-opus-5'; ModelVersion='1'
         ModelFormat='Anthropic'; SkuName='GlobalStandard'; Capacity=25; Owner='Team Alpha'; CostCenter=''
         AccountName='foundry-test'; ResourceGroup='rg-test'; Location='swedencentral'; SubscriptionName='ICT Test'
-        RiskLevel='Critical'; RetiresOn=(Get-Date '2026-08-20'); DaysToRetirement=3; TokensUsed=$null; QuotaUsedPercent=$null
+        RiskLevel='Critical'; RetiresOn=$critOn; DaysToRetirement=3; TokensUsed=$null; QuotaUsedPercent=$null
         ProvisioningState='Succeeded'; LifecycleStatus='Deprecating' }
 )
 
@@ -39,7 +45,7 @@ Test-That 'One grid row per deployment' { @($rows).Count -eq 3 }
 Test-That 'Carries the source object for the edit dialog' { $rows[0].Source.DeploymentName -eq 'gpt-4o-mini' }
 Test-That 'Token counts are abbreviated' { $rows[0].'Used' -eq '835.0K' }
 Test-That 'Null usage renders empty, not 0' { $rows[2].'Used' -eq '' }
-Test-That 'Retirement shown as a date' { $rows[1].Retires -eq '2026-08-31' }
+Test-That 'Retirement shown as a date' { $rows[1].Retires -eq $warnOn.ToString('yyyy-MM-dd') }
 Test-That 'Days-to-retirement is human readable' { $rows[1].'In' -eq '14 d' }
 Test-That 'Quota percent formatted' { $rows[1].'Peak %' -eq '88.0%' }
 Test-That 'Risk rank orders worst first' {
@@ -73,7 +79,7 @@ Test-That 'RiskOnly combines with search' {
 }
 
 Write-Host "`nStatus summary" -ForegroundColor Cyan
-$sum = Get-FoundryGridSummary -AllRows $rows -VisibleRows $rows -RefreshedAt (Get-Date '2026-08-17T09:30:00')
+$sum = Get-FoundryGridSummary -AllRows $rows -VisibleRows $rows -RefreshedAt (Get-Date '2026-08-17T09:30:00')   # fixed-clock: intentional - a pinned instant, not data that ages
 Test-That 'Counts deployments' { $sum -match '3 deployments' }
 Test-That 'Counts critical' { $sum -match '1 critical' }
 Test-That 'Counts warnings' { $sum -match '1 warning' }

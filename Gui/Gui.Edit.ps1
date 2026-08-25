@@ -114,8 +114,10 @@ function Show-FoundryEditDialog {
     $txtPrincipal = New-Object System.Windows.Forms.TextBox
     $txtPrincipal.Width = 260
     $txtPrincipal.Margin = New-Object System.Windows.Forms.Padding(0, 3, 8, 0)
-    # PlaceholderText does not exist on .NET Framework 4.x WinForms, so guard it.
-    try { $txtPrincipal.PlaceholderText = 'user@domain or object id' } catch { }
+    # PlaceholderText only exists on .NET Core 3+ WinForms, not on .NET Framework 4.x,
+    # so Windows PowerShell 5.1 does not have it. Assigning a property that does not
+    # exist raises a catchable RuntimeException, which makes this a safe feature probe.
+    try { $txtPrincipal.PlaceholderText = 'user@domain or object id' } catch { }  # api-check: ignore
 
     $cboRole = New-Object System.Windows.Forms.ComboBox
     $cboRole.DropDownStyle = 'DropDownList'
@@ -147,6 +149,16 @@ function Show-FoundryEditDialog {
     $chkShowKey.Height = 22
     $chkShowKey.ForeColor = [System.Drawing.Color]::DimGray
     $epHost.Controls.Add($chkShowKey)
+
+    # Shown only when the key cannot be read, so an empty masked box is never mistaken
+    # for an empty key.
+    $lblKeyNote = New-Object System.Windows.Forms.Label
+    $lblKeyNote.Dock = 'Top'
+    $lblKeyNote.Height = 18
+    $lblKeyNote.Text = ''
+    $lblKeyNote.Visible = $false
+    $lblKeyNote.ForeColor = [System.Drawing.Color]::Firebrick
+    $epHost.Controls.Add($lblKeyNote)
 
     $rowProject = New-FoundryCopyRow -Parent $epHost -Label 'Project endpoint' -Value ([string]$Row.ProjectEndpoint)
     $rowAnthropic = New-FoundryCopyRow -Parent $epHost -Label 'Anthropic endpoint' -Value ([string]$Row.AnthropicEndpoint)
@@ -183,6 +195,14 @@ function Show-FoundryEditDialog {
 
     $btnSaveTags = New-FoundryButton -Text 'Save tags' -Width 100
 
+    # Projects are a property of the ACCOUNT, so this sits with the account-level
+    # controls rather than in the danger zone: it grants a capability, it destroys
+    # nothing, and it is the fix for "Project can only be created under AIServices kind
+    # account with allowProjectManagement set to true".
+    $btnEnableProjects = New-FoundryButton -Text 'Enable projects' -Width 130
+    $btnEnableProjects.Enabled = ([string]$Row.ProjectMgmt -ne 'True')
+    if (-not $btnEnableProjects.Enabled) { $btnEnableProjects.Text = 'Projects enabled' }
+
     $ownerGrid.Controls.Add((New-FoundryLabel -Text 'Owner'), 0, 0)
     $ownerGrid.Controls.Add($txtOwner, 1, 0)
     $ownerGrid.Controls.Add((New-FoundryLabel -Text 'Owner id / UPN'), 2, 0)
@@ -192,6 +212,7 @@ function Show-FoundryEditDialog {
     $ownerGrid.Controls.Add((New-FoundryLabel -Text 'Apply to'), 2, 1)
     $ownerGrid.Controls.Add($cboScope, 3, 1)
     $ownerGrid.Controls.Add($btnSaveTags, 1, 2)
+    $ownerGrid.Controls.Add($btnEnableProjects, 3, 2)
 
     # -------------------------------------------------------------------- capacity
     $grpCapacity = New-Section -Title 'Capacity' -Height 92
@@ -227,6 +248,7 @@ Model        : $($Row.ModelName)  v$($Row.ModelVersion)   ($($Row.ModelFormat))
 Deployment   : $($Row.DeploymentName)   type $($Row.SkuName)   state $($Row.ProvisioningState)
 Resource     : $($Row.AccountName)  /  $($Row.ResourceGroup)  /  $($Row.Location)
 Subscription : $($Row.SubscriptionName)  ($($Row.SubscriptionId))
+Projects     : $(if ([string]$Row.ProjectMgmt -eq 'True') { 'enabled' } else { "DISABLED - projects cannot be created on this resource" })   (account kind $(if ($Row.AccountKind) { $Row.AccountKind } else { 'unknown' }))
 Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unknown' })$(
     if ($null -ne $Row.DaysToRetirement) { "   -   retires in $($Row.DaysToRetirement) day(s)" } else { '' })
 "@
@@ -238,15 +260,123 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
 
     $ctx = $State.Context
 
+    # -----------------------------------------------------------------------------
+    #  Async plumbing
+    #
+    #  Reading the account key and the role assignments used to run on the UI thread
+    #  from Add_Shown. Get-AzRoleAssignment resolves every principal through Microsoft
+    #  Graph and routinely takes tens of seconds; on a large tenant it can take minutes.
+    #  For all that time the window was painted but frozen - the reported lock-up.
+    #
+    #  Everything slow now runs in a background runspace, polled by a timer, exactly as
+    #  the tenant scan on the Manage tab does. State lives at module scope because the
+    #  timer's Tick fires long after this function has returned to ShowDialog, and a
+    #  free variable would resolve to $null by then. Only one task runs at a time, which
+    #  is safe: this dialog is modal.
+    # -----------------------------------------------------------------------------
+    $script:EditDlg = [PSCustomObject]@{
+        Form         = $dlg
+        Ctx          = $ctx
+        Row          = $Row
+        State        = $State
+        KeyBox       = $rowKey.TextBox
+        KeyNote      = $lblKeyNote
+        Roles        = $lstRoles
+        Footer       = $lblFooter
+        Principal    = $txtPrincipal
+        RoleCombo    = $cboRole
+        AllButtons   = @($btnSaveCapacity, $btnSaveTags, $btnGrant, $btnKey1, $btnKey2, $btnDelete, $btnLoadRoles, $btnEnableProjects)
+        WriteButtons = @($btnSaveCapacity, $btnSaveTags, $btnGrant, $btnKey1, $btnKey2, $btnDelete, $btnEnableProjects)
+        BtnProjects  = $btnEnableProjects
+        Job          = $null
+        Poller       = $null
+        Deadline     = $null
+        Timeout      = 0
+        OnDone       = $null
+        Closing      = $false
+    }
+
+    $setEnabled = {
+        param([bool]$enabled)
+        foreach ($b in $script:EditDlg.AllButtons) { $b.Enabled = $enabled }
+        # Never re-enable a write button that read-only mode is holding down.
+        if ($enabled -and (Test-FoundryReadOnly)) {
+            foreach ($b in $script:EditDlg.WriteButtons) { $b.Enabled = $false }
+        }
+        # Already-on is a permanent state; do not offer it again.
+        if ([string]$script:EditDlg.Row.ProjectMgmt -eq 'True') { $script:EditDlg.BtnProjects.Enabled = $false }
+    }
+    $script:EditDlg | Add-Member -NotePropertyName SetEnabled -NotePropertyValue $setEnabled -Force
+
+    $runTask = {
+        param(
+            [scriptblock]$Body,
+            $Arguments,
+            [string]$Status,
+            [scriptblock]$OnDone,
+            [int]$TimeoutSeconds = 180
+        )
+
+        $d = $script:EditDlg
+        if ($d.Job) { $d.Footer.Text = 'Still working - wait for the current operation to finish.'; return }
+
+        & $d.SetEnabled $false
+        $d.Footer.Text = $Status
+        $d.OnDone = $OnDone
+        $d.Timeout = $TimeoutSeconds
+        $d.Deadline = ([datetime]::UtcNow).AddSeconds($TimeoutSeconds)
+        $d.Job = Start-FoundryUiJob -Body $Body -Context $d.Ctx -Arguments $Arguments -ModulePath $d.State.ModulePath
+
+        $poller = New-Object System.Windows.Forms.Timer
+        $poller.Interval = 250
+        $poller.Add_Tick({
+            $d = $script:EditDlg
+            if (-not $d -or -not $d.Job) { $this.Stop(); $this.Dispose(); return }
+
+            if ($d.Job.Sync.Status) { $d.Footer.Text = [string]$d.Job.Sync.Status }
+            Sync-FoundryLogWindow
+
+            $finished = Test-FoundryUiJob -Job $d.Job
+            $expired = ([datetime]::UtcNow -gt $d.Deadline)
+            if (-not $finished -and -not $expired) { return }
+
+            $this.Stop(); $this.Dispose()
+            $d.Poller = $null
+
+            if ($finished) {
+                $outcome = Complete-FoundryUiJob -Job $d.Job
+            }
+            else {
+                Stop-FoundryOperation -Cancellation $d.Job.Sync.Cancel -Reason 'Timed out' | Out-Null
+                $outcome = [PSCustomObject]@{
+                    Result = $null
+                    Error  = "Azure did not answer within $($d.Timeout) seconds. It may simply be slow - press Reload to try again."
+                }
+            }
+
+            $d.Job = $null
+            $callback = $d.OnDone
+            $d.OnDone = $null
+            & $d.SetEnabled $true
+
+            # The dialog may have been closed while this was in flight.
+            if ($d.Closing -or $d.Form.IsDisposed) { return }
+            if ($callback) { & $callback $outcome }
+        })
+        $d.Poller = $poller
+        $poller.Start()
+    }
+    $script:EditDlg | Add-Member -NotePropertyName RunTask -NotePropertyValue $runTask -Force
+
     $chkShowKey.Add_CheckedChanged({ $rowKey.TextBox.UseSystemPasswordChar = -not $chkShowKey.Checked })
 
+    # For the short ARM calls (capacity, tags, rotate, delete). Anything that talks to
+    # Microsoft Graph goes through RunTask instead - see the note above.
     $setBusy = {
         param([bool]$busy, [string]$msg)
-        $lblFooter.Text = $msg
-        foreach ($c in @($btnSaveCapacity, $btnSaveTags, $btnGrant, $btnKey1, $btnKey2, $btnDelete, $btnLoadRoles)) {
-            $c.Enabled = -not $busy
-        }
-        $dlg.Refresh()
+        $script:EditDlg.Footer.Text = $msg
+        & $script:EditDlg.SetEnabled (-not $busy)
+        $script:EditDlg.Form.Refresh()
     }
 
     # ---- capacity ---------------------------------------------------------------
@@ -292,16 +422,7 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
     })
 
     # ---- keys --------------------------------------------------------------------
-    $loadKey = {
-        try {
-            $k = Get-FoundryAccountKey -Context $ctx -Row $Row
-            $rowKey.TextBox.Text = $k.Key1
-        }
-        catch {
-            $rowKey.TextBox.Text = ''
-            Write-FoundryLog -Message "Could not read keys for '$($Row.AccountName)': $($_.Exception.Message)" -Level WARN | Out-Null
-        }
-    }
+
 
     $rotate = {
         param([string]$KeyName)
@@ -320,8 +441,10 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
 
         & $setBusy $true "Rotating $KeyName..."
         try {
-            New-FoundryApiKey -Context $ctx -Row $Row -KeyName $KeyName -Confirm:$false | Out-Null
-            & $loadKey
+            # The cmdlet hands back both keys, so the box can be refreshed from its
+            # return value - no second round trip, and nothing to re-read.
+            $rotated = New-FoundryApiKey -Context $ctx -Row $Row -KeyName $KeyName -Confirm:$false
+            if ($rotated) { $script:EditDlg.KeyBox.Text = [string]$rotated.Key1 }
             $lblFooter.Text = "$KeyName rotated. Update every client that used it."
         }
         catch {
@@ -337,33 +460,149 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
     $btnKey2.Add_Click({ & $rotate 'Key2' })
 
     # ---- roles ---------------------------------------------------------------------
-    $loadRoles = {
-        $lstRoles.Items.Clear()
-        try {
-            $assignments = Get-FoundryRoleAssignment -Context $ctx -Row $Row
-            foreach ($a in @($assignments)) {
-                $item = New-Object System.Windows.Forms.ListViewItem(
-                    $(if ($a.DisplayName) { [string]$a.DisplayName } else { [string]$a.ObjectId }))
-                [void]$item.SubItems.Add([string]$a.RoleDefinitionName)
-                [void]$item.SubItems.Add([string]$a.ObjectType)
-                # Inherited assignments cannot be removed here - only at the scope that owns them.
-                [void]$item.SubItems.Add($(if ($a.IsInherited) { 'inherited' } else { 'this resource' }))
-                if ($a.IsInherited) { $item.ForeColor = [System.Drawing.Color]::DimGray }
-                [void]$lstRoles.Items.Add($item)
-            }
-            if ($lstRoles.Items.Count -eq 0) {
-                [void]$lstRoles.Items.Add((New-Object System.Windows.Forms.ListViewItem('(none readable - needs permission to read role assignments)')))
-            }
+    # ---- key + roles ---------------------------------------------------------------
+    # Rendering only: it is handed data that a background runspace already fetched.
+    $renderRoles = {
+        param($Assignments, [string]$ErrorText)
+        $lst = $script:EditDlg.Roles
+        $lst.Items.Clear()
+        if ($ErrorText) {
+            [void]$lst.Items.Add((New-Object System.Windows.Forms.ListViewItem("(could not read: $ErrorText)")))
+            return
         }
-        catch {
-            [void]$lstRoles.Items.Add((New-Object System.Windows.Forms.ListViewItem("(could not read: $($_.Exception.Message))")))
+        foreach ($a in @($Assignments)) {
+            $item = New-Object System.Windows.Forms.ListViewItem(
+                $(if ($a.DisplayName) { [string]$a.DisplayName } else { [string]$a.ObjectId }))
+            [void]$item.SubItems.Add([string]$a.RoleDefinitionName)
+            [void]$item.SubItems.Add([string]$a.ObjectType)
+            # Inherited assignments cannot be removed here - only at the scope that owns them.
+            [void]$item.SubItems.Add($(if ($a.IsInherited) { 'inherited' } else { 'this resource' }))
+            if ($a.IsInherited) { $item.ForeColor = [System.Drawing.Color]::DimGray }
+            [void]$lst.Items.Add($item)
+        }
+        if ($lst.Items.Count -eq 0) {
+            [void]$lst.Items.Add((New-Object System.Windows.Forms.ListViewItem('(none readable - needs permission to read role assignments)')))
         }
     }
+    $script:EditDlg | Add-Member -NotePropertyName RenderRoles -NotePropertyValue $renderRoles -Force
 
-    $btnLoadRoles.Add_Click({ & $loadRoles })
+    $startLoad = {
+        $d = $script:EditDlg
+        $d.KeyBox.Text = ''
+        $d.KeyNote.Text = 'Reading key...'
+        $d.KeyNote.ForeColor = [System.Drawing.Color]::DimGray
+        $d.KeyNote.Visible = $true
+        $d.Roles.Items.Clear()
+        [void]$d.Roles.Items.Add((New-Object System.Windows.Forms.ListViewItem('(loading...)')))
+
+        $body = {
+            param($Context, $Arguments, $Sync)
+            $out = @{ Key = ''; KeyError = ''; Roles = @(); RolesError = '' }
+
+            $Sync.Status = 'Reading the account keys...'
+            try { $out.Key = [string](Get-FoundryAccountKey -Context $Context -Row $Arguments.Row).Key1 }
+            catch { $out.KeyError = $_.Exception.Message }
+
+            if (-not (Test-FoundryCancelled -Cancellation $Sync.Cancel)) {
+                # Get-AzRoleAssignment resolves each principal through Microsoft Graph.
+                # This is the slow one, and the reason none of it runs on the UI thread.
+                $Sync.Status = 'Reading role assignments (Microsoft Graph - can take a while)...'
+                try { $out.Roles = @(Get-FoundryRoleAssignment -Context $Context -Row $Arguments.Row) }
+                catch { $out.RolesError = $_.Exception.Message }
+            }
+
+            $out
+        }
+
+        & $d.RunTask $body @{ Row = $d.Row } 'Loading keys and role assignments...' {
+            param($Outcome)
+            $dd = $script:EditDlg
+            if ($Outcome.Error) {
+                $dd.KeyBox.Text = ''
+                & $dd.RenderRoles $null $Outcome.Error
+                $dd.Footer.Text = "Could not load: $($Outcome.Error)"
+                Write-FoundryLog -Message "Edit dialog load failed: $($Outcome.Error)" -Level WARN | Out-Null
+                return
+            }
+            $r = $Outcome.Result
+
+            if ($r.KeyError) {
+                # Show the real reason instead of a generic "check permissions": since
+                # keys are read by resource id, a failure here is a genuine Azure answer
+                # worth reading, not a subscription mix-up.
+                $dd.KeyBox.Text = ''
+                $dd.KeyNote.Text = 'Key unavailable - see log'
+                $dd.KeyNote.ForeColor = [System.Drawing.Color]::Firebrick
+                $dd.KeyNote.Visible = $true
+                Write-FoundryLog -Message "Could not read keys for '$($dd.Row.AccountName)': $($r.KeyError)" -Level WARN | Out-Null
+            }
+            else {
+                $dd.KeyBox.Text = [string]$r.Key
+                $dd.KeyNote.Visible = $false
+            }
+
+            & $dd.RenderRoles $r.Roles ([string]$r.RolesError)
+
+            $dd.Footer.Text = if ($r.KeyError) {
+                "Loaded. Key could not be read: $($r.KeyError)"
+            }
+            else { 'Loaded.' }
+        } 180
+    }
+    $script:EditDlg | Add-Member -NotePropertyName StartLoad -NotePropertyValue $startLoad -Force
+
+    $btnLoadRoles.Add_Click({ & $script:EditDlg.StartLoad })
+
+    $btnEnableProjects.Add_Click({
+        $d = $script:EditDlg
+
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Enable project management on resource '$($d.Row.AccountName)'?" + [Environment]::NewLine + [Environment]::NewLine +
+            'This sets allowProjectManagement = true on the ACCOUNT, which is what Azure ' +
+            'requires before any Foundry project can be created on it. It affects every ' +
+            'deployment on the resource, adds no cost, and cannot be undone through this tool.',
+            'Enable projects', [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question)
+
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $d.Footer.Text = 'Cancelled.'; return }
+
+        $body = {
+            param($Context, $Arguments, $Sync)
+            Enable-FoundryProjectManagement -Context $Context -AccountId $Arguments.AccountId `
+                -AccountKind $Arguments.AccountKind -SubscriptionId $Arguments.SubscriptionId `
+                -StatusSink $Sync -Cancellation $Sync.Cancel -Confirm:$false
+        }
+
+        & $d.RunTask $body @{
+            AccountId = [string]$d.Row.AccountId; AccountKind = [string]$d.Row.AccountKind
+            SubscriptionId = [string]$d.Row.SubscriptionId
+        } 'Enabling project management...' {
+            param($Outcome)
+            $dd = $script:EditDlg
+            if ($Outcome.Error) {
+                [System.Windows.Forms.MessageBox]::Show($Outcome.Error, 'Could not enable projects',
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                $dd.Footer.Text = 'Enabling projects failed.'
+                return
+            }
+            if (-not $Outcome.Result) {
+                $dd.Footer.Text = 'Not enabled - read-only mode is on.'
+                return
+            }
+
+            # Update the in-memory row so the grid and this dialog agree without a rescan.
+            $dd.Row.ProjectMgmt = 'True'
+            $dd.BtnProjects.Text = 'Projects enabled'
+            $dd.BtnProjects.Enabled = $false
+            $script:EditChanged = $true
+            $dd.Footer.Text = 'Project management enabled - projects can now be created on this resource.'
+        } 180
+    })
 
     $btnGrant.Add_Click({
-        $principal = $txtPrincipal.Text.Trim()
+        $d = $script:EditDlg
+        $principal = $d.Principal.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($principal)) {
             [System.Windows.Forms.MessageBox]::Show('Enter a user principal name or an object id.', 'Grant role',
                 [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -371,47 +610,71 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
             return
         }
 
-        & $setBusy $true 'Resolving principal...'
-        try {
-            $objectId = $principal
-            $display = $principal
+        # Phase 1 - resolve the principal. Get-AzADUser is a Graph call, so it runs in
+        # the background; the confirmation prompt happens after it returns.
+        $resolveBody = {
+            param($Context, $Arguments, $Sync)
+            $p = [string]$Arguments.Principal
+            $Sync.Status = "Resolving '$p' in the directory..."
+            if ($p -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+                return @{ ObjectId = $p; Display = $p }
+            }
+            $user = Get-AzADUser -UserPrincipalName $p -DefaultProfile $Context -ErrorAction SilentlyContinue
+            if (-not $user) { $user = Get-AzADUser -Mail $p -DefaultProfile $Context -ErrorAction SilentlyContinue }
+            if (-not $user) { throw "Could not find a directory user for '$p'. Paste the object id instead." }
+            @{ ObjectId = [string]$user.Id; Display = "$($user.DisplayName) <$p>" }
+        }
 
-            # A UPN has to be resolved to an object id before it can be assigned.
-            if ($principal -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-                $user = Get-AzADUser -UserPrincipalName $principal -DefaultProfile $ctx -ErrorAction SilentlyContinue
-                if (-not $user) { $user = Get-AzADUser -Mail $principal -DefaultProfile $ctx -ErrorAction SilentlyContinue }
-                if (-not $user) {
-                    throw "Could not find a directory user for '$principal'. Paste the object id instead."
-                }
-                $objectId = $user.Id
-                $display = "$($user.DisplayName) <$principal>"
+        & $d.RunTask $resolveBody @{ Principal = $principal } 'Resolving principal...' {
+            param($Outcome)
+            $dd = $script:EditDlg
+            if ($Outcome.Error) {
+                [System.Windows.Forms.MessageBox]::Show($Outcome.Error, 'Grant failed',
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                $dd.Footer.Text = 'Grant failed.'
+                return
             }
 
+            $resolved = $Outcome.Result
+            $role = [string]$dd.RoleCombo.SelectedItem
+
             $answer = [System.Windows.Forms.MessageBox]::Show(
-                "Grant '$($cboRole.SelectedItem)' on resource '$($Row.AccountName)' to:" + [Environment]::NewLine +
-                "$display" + [Environment]::NewLine + [Environment]::NewLine +
+                "Grant '$role' on resource '$($dd.Row.AccountName)' to:" + [Environment]::NewLine +
+                "$($resolved.Display)" + [Environment]::NewLine + [Environment]::NewLine +
                 'This is a privilege change and will be recorded in the audit log. Continue?',
                 'Grant role', [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Warning)
 
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $lblFooter.Text = 'Cancelled.'; return }
+            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $dd.Footer.Text = 'Cancelled.'; return }
 
-            & $setBusy $true 'Granting role...'
-            Grant-FoundryRole -Context $ctx -Row $Row -PrincipalId $objectId `
-                -Role ([string]$cboRole.SelectedItem) -PrincipalDisplayName $display -Confirm:$false | Out-Null
+            # Phase 2 - the assignment itself.
+            $grantBody = {
+                param($Context, $Arguments, $Sync)
+                $Sync.Status = 'Creating the role assignment...'
+                Grant-FoundryRole -Context $Context -Row $Arguments.Row -PrincipalId $Arguments.ObjectId `
+                    -Role $Arguments.Role -PrincipalDisplayName $Arguments.Display -Confirm:$false | Out-Null
+                'granted'
+            }
 
-            $script:EditChanged = $true
-            $txtPrincipal.Clear()
-            & $loadRoles
-            $lblFooter.Text = 'Role granted.'
-        }
-        catch {
-            [System.Windows.Forms.MessageBox]::Show("$_", 'Grant failed',
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-            $lblFooter.Text = 'Grant failed.'
-        }
-        finally { & $setBusy $false $lblFooter.Text }
+            & $dd.RunTask $grantBody @{
+                Row = $dd.Row; ObjectId = $resolved.ObjectId; Role = $role; Display = $resolved.Display
+            } 'Granting role...' {
+                param($GrantOutcome)
+                $d3 = $script:EditDlg
+                if ($GrantOutcome.Error) {
+                    [System.Windows.Forms.MessageBox]::Show($GrantOutcome.Error, 'Grant failed',
+                        [System.Windows.Forms.MessageBoxButtons]::OK,
+                        [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                    $d3.Footer.Text = 'Grant failed.'
+                    return
+                }
+                $script:EditChanged = $true
+                $d3.Principal.Clear()
+                $d3.Footer.Text = 'Role granted - reloading assignments...'
+                & $d3.StartLoad
+            } 180
+        } 120
     })
 
     # ---- delete -----------------------------------------------------------------------
@@ -458,13 +721,30 @@ Lifecycle    : $(if ($Row.LifecycleStatus) { $Row.LifecycleStatus } else { 'unkn
     }
 
     $script:EditChanged = $false
-    $dlg.Add_Shown({
-        & $loadKey
-        & $loadRoles
+
+    # Kick the load off AFTER the window is on screen, so the dialog paints immediately
+    # and stays responsive while Azure is queried.
+    $dlg.Add_Shown({ & $script:EditDlg.StartLoad })
+
+    $dlg.Add_FormClosing({
+        $d = $script:EditDlg
+        if (-not $d) { return }
+        $d.Closing = $true
+        if ($d.Poller) {
+            try { $d.Poller.Stop(); $d.Poller.Dispose() } catch { }
+            $d.Poller = $null
+        }
+        if ($d.Job) {
+            # Do not block the close on a slow Graph call - cancel it and let the
+            # runspace unwind by itself.
+            try { Stop-FoundryOperation -Cancellation $d.Job.Sync.Cancel -Reason 'Edit dialog closed' | Out-Null } catch { }
+            $d.Job = $null
+        }
     })
 
     [void]$dlg.ShowDialog($Owner)
     $dlg.Dispose()
+    $script:EditDlg = $null
 
     [bool]$script:EditChanged
 }

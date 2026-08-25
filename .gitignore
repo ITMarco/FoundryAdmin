@@ -1,0 +1,17 @@
+# Runtime output - never commit tenant data or logs
+logs/
+*.log
+audit.csv
+settings.json
+*.csv
+*.html
+!README*.html
+
+# Local scratch
+*.zip
+.vscode/
+.idea/
+*.user
+
+# PowerShell module build output
+output/

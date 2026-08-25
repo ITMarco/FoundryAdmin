@@ -394,7 +394,10 @@ function Start-FoundryUiJob {
         [Parameter(Mandatory = $true)][scriptblock]$Body,
         $Context,
         $Arguments,
-        [Parameter(Mandatory = $true)][string]$ModulePath
+        [Parameter(Mandatory = $true)][string]$ModulePath,
+        # Pass $Host here for work that must be able to prompt. See the note below.
+        $CallerHost,
+        [ValidateSet('MTA', 'STA')][string]$Apartment = 'MTA'
     )
 
     $sync = [hashtable]::Synchronized(@{
@@ -405,8 +408,18 @@ function Start-FoundryUiJob {
         Cancel    = (New-FoundryCancellation)
     })
 
-    $rs = [runspacefactory]::CreateRunspace()
-    $rs.ApartmentState = 'MTA'
+    # A runspace created with no host gets a minimal one that THROWS on any attempt to
+    # interact: "A command that prompts the user failed because the host program or the
+    # command type does not support user interaction." Connect-AzAccount does interact,
+    # so the sign-in job has to be handed the real host. Everything else is better off
+    # without it - a background scan must never be able to block on a prompt.
+    $rs = if ($CallerHost) {
+        [runspacefactory]::CreateRunspace($CallerHost)
+    } else {
+        [runspacefactory]::CreateRunspace()
+    }
+    # WAM's account picker and the browser handoff both want a single-threaded apartment.
+    $rs.ApartmentState = $Apartment
     $rs.ThreadOptions = 'ReuseThread'
     $rs.Open()
     $rs.SessionStateProxy.SetVariable('Sync', $sync)

@@ -1,163 +1,177 @@
-function Get-FoundryHealthReport {
-    <#
-    .SYNOPSIS
-        One-shot tenant health check: retirement risk, throttling headroom, governance gaps.
+# =====================================================================================
+#  FoundryAdmin - module loader
+#
+#  Private/ holds the engine (testable without Azure or a GUI).
+#  Public/  holds the exported cmdlets.
+#  Gui/     is loaded on demand by Show-FoundryAdmin, never at import time, so the module
+#           imports cleanly on a server with no desktop experience.
+# =====================================================================================
 
-    .DESCRIPTION
-        Designed to run unattended on a schedule. Returns an object, writes optional CSV /
-        HTML, and sets $LASTEXITCODE-friendly counts so a scheduled task can act on the
-        result without parsing text.
+$ErrorActionPreference = 'Stop'
 
-        This is the answer to "warn me before a model is deprecated" and "warn me when
-        tokens run low", in the simplest form that actually works: no state, no database,
-        run it daily and read the output.
+$script:ModuleRoot = $PSScriptRoot
 
-    .PARAMETER WarnDays
-        Days before retirement to start warning. Defaults to 30, per requirement.
+# Order matters: logging first (everything calls it), then REST, then the engines.
+$loadOrder = @(
+    'Private/Core.Logging.ps1'
+    'Private/Core.Rest.ps1'
+    'Private/Core.Auth.ps1'
+    'Private/Core.Settings.ps1'
+    'Private/Core.Catalog.ps1'
+    'Private/Core.Inventory.ps1'
+    'Private/Core.Metrics.ps1'
+    'Private/Core.Alerts.ps1'
+    'Private/Core.Write.ps1'
+    'Private/Core.Deploy.ps1'
+    'Private/Core.View.ps1'
+)
 
-    .PARAMETER OutputPath
-        Folder for report files. Files are timestamped.
-
-    .PARAMETER AsHtml
-        Also write a self-contained HTML report, suitable for mailing.
-
-    .EXAMPLE
-        # Daily scheduled check
-        $r = Get-FoundryHealthReport -OutputPath C:\Reports -AsHtml
-        if ($r.Critical -gt 0) { exit 2 } elseif ($r.Warning -gt 0) { exit 1 }
-    #>
-    [CmdletBinding()]
-    param(
-        $Context,
-        [string]$TenantId,
-        [string[]]$SubscriptionId,
-        [int]$WarnDays = 30,
-        [int]$CriticalDays = 7,
-        [int]$UsageHours = 168,
-        [double]$QuotaWarnPercent = 75,
-        [double]$QuotaCriticalPercent = 90,
-        [string]$OutputPath,
-        [switch]$AsHtml,
-        [switch]$IncludeInfo,
-        [switch]$SkipUsage,
-        $Cancellation,
-        [scriptblock]$Progress
-    )
-
-    if (-not $Context) { $Context = Get-AzContext }
-    if (-not $Context) { throw 'Not signed in. Run Connect-AzAccount first.' }
-
-    $started = [DateTime]::Now
-
-    $inv = Get-FoundryInventory -Context $Context -TenantId $TenantId -SubscriptionId $SubscriptionId `
-                -IncludeRisk -IncludeUsage:(-not $SkipUsage) -UsageHours $UsageHours `
-                -WarnDays $WarnDays -Cancellation $Cancellation -Progress $Progress
-
-    $alerts = Get-FoundryAlert -Inventory $inv -WarnDays $WarnDays -CriticalDays $CriticalDays `
-                -QuotaWarnPercent $QuotaWarnPercent -QuotaCriticalPercent $QuotaCriticalPercent `
-                -IncludeInfo:$IncludeInfo
-
-    $report = [PSCustomObject]@{
-        GeneratedAt  = $started
-        Duration     = [DateTime]::Now - $started
-        Deployments  = @($inv).Count
-        Alerts       = @($alerts)
-        Critical     = @($alerts | Where-Object Severity -eq 'Critical').Count
-        Warning      = @($alerts | Where-Object Severity -eq 'Warning').Count
-        Info         = @($alerts | Where-Object Severity -eq 'Info').Count
-        Retiring     = @($inv | Where-Object { $null -ne $_.DaysToRetirement -and $_.DaysToRetirement -le $WarnDays }).Count
-        Unowned      = @($inv | Where-Object { [string]::IsNullOrWhiteSpace($_.Owner) }).Count
-        Inventory    = @($inv)
-        InventoryCsv = $null
-        AlertCsv     = $null
-        HtmlPath     = $null
-    }
-
-    if ($OutputPath) {
-        if (-not (Test-Path -LiteralPath $OutputPath)) {
-            New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
-        }
-        $stamp = $started.ToString('yyyyMMdd-HHmmss')
-
-        $report.InventoryCsv = Join-Path $OutputPath "foundry-inventory-$stamp.csv"
-        Export-FoundryInventory -Inventory $inv -Path $report.InventoryCsv | Out-Null
-
-        $report.AlertCsv = Join-Path $OutputPath "foundry-alerts-$stamp.csv"
-        Export-FoundryAlert -Alerts $alerts -Path $report.AlertCsv | Out-Null
-
-        if ($AsHtml) {
-            $report.HtmlPath = Join-Path $OutputPath "foundry-health-$stamp.html"
-            ConvertTo-FoundryHtmlReport -Report $report -Path $report.HtmlPath
-        }
-    }
-
-    Write-FoundryLog -Level $(if ($report.Critical -gt 0) { 'ERROR' } elseif ($report.Warning -gt 0) { 'WARN' } else { 'OK' }) `
-        -Message ("Health report: {0} deployment(s), {1} critical, {2} warning, {3} retiring within {4} days, {5} unowned." -f `
-            $report.Deployments, $report.Critical, $report.Warning, $report.Retiring, $WarnDays, $report.Unowned) | Out-Null
-
-    $report
+foreach ($rel in $loadOrder) {
+    $path = Join-Path $script:ModuleRoot $rel
+    if (Test-Path -LiteralPath $path) { . $path }
+    else { Write-Warning "FoundryAdmin: missing component $rel" }
 }
 
-function ConvertTo-FoundryHtmlReport {
+# Public cmdlets - load whatever is present so the module survives a partial deployment.
+Get-ChildItem -Path (Join-Path $script:ModuleRoot 'Public') -Filter '*.ps1' -ErrorAction SilentlyContinue |
+    Sort-Object Name | ForEach-Object { . $_.FullName }
+
+function Import-FoundryGui {
     <#
-    .SYNOPSIS
-        Self-contained HTML summary - inline CSS only, safe to email.
+        Loads the WinForms layer on demand. Kept out of module import so FoundryAdmin
+        imports cleanly on Server Core / Linux, where System.Windows.Forms does not exist
+        and Gui.Common.ps1's top-level Add-Type would throw.
+
+        THE SCOPE TRAP, and why this function is not three lines long:
+
+        Dot-sourcing a .ps1 from inside a FUNCTION puts that file's functions and
+        variables into the FUNCTION'S scope, not the module's. They exist while this
+        function runs and are destroyed the moment it returns. The previous version did
+        exactly that, reported success, and left Show-FoundryAdmin unable to find a
+        single GUI function - "The term 'Initialize-FoundryUi' is not recognized".
+
+        So: dot-source here, then copy every newly defined function into the module
+        script scope, where it outlives this call. WinForms event handlers resolve their
+        free variables and command names through the module scope chain at invocation
+        time, so module scope is exactly where these have to live. $script: assignments
+        inside the dot-sourced files (the shared fonts and colours) already land in
+        module scope, so they need no promotion.
     #>
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]$Report,
-        [Parameter(Mandatory = $true)][string]$Path
-    )
+    param()
+    if ($script:GuiLoaded) { return }
 
-    function Get-HtmlEncoded {
-        param([string]$s)
-        if ($null -eq $s) { return '' }
-        $s.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
-    }
+    $files = @('Gui/Gui.Common.ps1', 'Gui/Gui.Manage.ps1', 'Gui/Gui.Edit.ps1', 'Gui/Gui.Add.ps1')
 
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Foundry health report</title><style>')
-    [void]$sb.AppendLine('body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1b1b1b;background:#fff}')
-    [void]$sb.AppendLine('h1{font-size:20px;margin:0 0 4px} .sub{color:#666;font-size:12px;margin-bottom:20px}')
-    [void]$sb.AppendLine('.cards{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}')
-    [void]$sb.AppendLine('.card{border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;min-width:120px}')
-    [void]$sb.AppendLine('.card .n{font-size:26px;font-weight:600} .card .l{font-size:11px;color:#666;text-transform:uppercase}')
-    [void]$sb.AppendLine('.crit{color:#b3261e} .warn{color:#8a6100} .ok{color:#1a6b34}')
-    [void]$sb.AppendLine('table{border-collapse:collapse;width:100%;font-size:12px}')
-    [void]$sb.AppendLine('th{text-align:left;background:#f3f3f3;padding:8px;border-bottom:2px solid #ddd}')
-    [void]$sb.AppendLine('td{padding:7px 8px;border-bottom:1px solid #eee;vertical-align:top}')
-    [void]$sb.AppendLine('tr:nth-child(even) td{background:#fafafa}')
-    [void]$sb.AppendLine('.pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}')
-    [void]$sb.AppendLine('.pill.Critical{background:#fce8e6;color:#b3261e}.pill.Warning{background:#fff4e0;color:#8a6100}.pill.Info{background:#eef2f7;color:#33507a}')
-    [void]$sb.AppendLine('</style></head><body>')
-
-    [void]$sb.AppendLine("<h1>Microsoft Foundry health report</h1>")
-    [void]$sb.AppendLine("<div class='sub'>Generated $($Report.GeneratedAt.ToString('yyyy-MM-dd HH:mm')) &middot; $($Report.Deployments) deployment(s) scanned</div>")
-
-    [void]$sb.AppendLine('<div class="cards">')
-    [void]$sb.AppendLine("<div class='card'><div class='n crit'>$($Report.Critical)</div><div class='l'>Critical</div></div>")
-    [void]$sb.AppendLine("<div class='card'><div class='n warn'>$($Report.Warning)</div><div class='l'>Warning</div></div>")
-    [void]$sb.AppendLine("<div class='card'><div class='n'>$($Report.Retiring)</div><div class='l'>Retiring soon</div></div>")
-    [void]$sb.AppendLine("<div class='card'><div class='n'>$($Report.Unowned)</div><div class='l'>No owner</div></div>")
-    [void]$sb.AppendLine("<div class='card'><div class='n'>$($Report.Deployments)</div><div class='l'>Deployments</div></div>")
-    [void]$sb.AppendLine('</div>')
-
-    if (@($Report.Alerts).Count -eq 0) {
-        [void]$sb.AppendLine("<p class='ok'><strong>No issues found.</strong></p>")
-    }
-    else {
-        [void]$sb.AppendLine('<table><tr><th>Severity</th><th>Category</th><th>Deployment</th><th>Owner</th><th>Issue</th><th>Action</th></tr>')
-        foreach ($a in $Report.Alerts) {
-            [void]$sb.AppendLine(('<tr><td><span class="pill {0}">{0}</span></td><td>{1}</td><td>{2}<br><span style="color:#888">{3}</span></td><td>{4}</td><td>{5}</td><td>{6}</td></tr>' -f `
-                (Get-HtmlEncoded $a.Severity), (Get-HtmlEncoded $a.Category),
-                (Get-HtmlEncoded $a.DeploymentName), (Get-HtmlEncoded $a.AccountName),
-                (Get-HtmlEncoded $(if ($a.Owner) { $a.Owner } else { 'unassigned' })),
-                (Get-HtmlEncoded $a.Message), (Get-HtmlEncoded $a.Action)))
+    foreach ($f in $files) {
+        if (-not (Test-Path -LiteralPath (Join-Path $script:ModuleRoot $f))) {
+            throw "Missing GUI component: $f (expected under $script:ModuleRoot)"
         }
-        [void]$sb.AppendLine('</table>')
     }
 
-    [void]$sb.AppendLine('</body></html>')
-    $sb.ToString() | Set-Content -LiteralPath $Path -Encoding UTF8
-    Write-FoundryLog -Message "HTML report written to $Path" -Level OK | Out-Null
+    # Snapshot first so promotion only touches what the GUI files actually added.
+    $before = @{}
+    Get-ChildItem -Path Function:\ | ForEach-Object { $before[$_.Name] = $true }
+
+    foreach ($f in $files) {
+        $p = Join-Path $script:ModuleRoot $f
+        try { . $p }
+        catch { throw "Failed to load ${f}: $($_.Exception.Message)" }
+    }
+
+    $promoted = 0
+    foreach ($fn in @(Get-ChildItem -Path Function:\)) {
+        if (-not $before.ContainsKey($fn.Name)) {
+            Set-Item -Path "Function:script:$($fn.Name)" -Value $fn.ScriptBlock
+            $promoted++
+        }
+    }
+
+    # Verify against MODULE scope, not this function's scope - the local copies are
+    # still visible here and would make any check pass for the wrong reason.
+    $moduleFunctions = @(& $ExecutionContext.SessionState.Module { Get-ChildItem -Path Function:\ | ForEach-Object Name })
+    $required = @(
+        'Initialize-FoundryUi', 'New-FoundryForm', 'New-FoundryButton', 'New-FoundryLabel'
+        'Copy-FoundryToClipboard', 'New-FoundryCopyRow'
+        'Initialize-FoundryLogWindow', 'Sync-FoundryLogWindow', 'Show-FoundryLogWindow', 'Close-FoundryLogWindow'
+        'Start-FoundryUiJob', 'Test-FoundryUiJob', 'Complete-FoundryUiJob'
+        'New-FoundryManageTab', 'New-FoundryAddTab', 'Show-FoundryEditDialog'
+    )
+    $absent = @($required | Where-Object { $moduleFunctions -notcontains $_ })
+    if ($absent.Count -gt 0) {
+        throw ("GUI files loaded but these functions did not reach module scope: {0}. " +
+               "Promoted {1} function(s) from {2} file(s)." -f ($absent -join ', '), $promoted, $files.Count)
+    }
+
+    Write-FoundryLog -Message "GUI layer loaded ($promoted functions)." -Level OK | Out-Null
+    $script:GuiLoaded = $true
 }
+
+# Start a diagnostic log as soon as the module is imported, so nothing is lost.
+Initialize-FoundryLog | Out-Null
+Write-FoundryLog -Message "FoundryAdmin loaded from $script:ModuleRoot" -Level OK | Out-Null
+
+Export-ModuleMember -Function @(
+    # inventory and reporting
+    'Get-FoundryInventory'
+    'Export-FoundryInventory'
+    'Export-FoundryAlert'
+    'Get-FoundryHealthReport'
+    'ConvertTo-FoundryHtmlReport'
+    'Get-FoundryAlert'
+
+    # catalog
+    'New-FoundryDeployment'
+    'Get-FoundryRegion'
+    'ConvertTo-FoundryGridRow'
+    'Select-FoundryGridFilter'
+    'Get-FoundryGridSummary'
+    'Format-FoundryTokenCount'
+    'Get-FoundryRiskRank'
+    'Import-FoundryGui'
+    'Get-FoundryDeployableModel'
+    'Get-FoundryModelIndex'
+    'Get-FoundryNewerVersion'
+    'Clear-FoundryCatalogCache'
+
+    # write operations
+    'Set-FoundryDeploymentCapacity'
+    'Set-FoundryOwnerTag'
+    'New-FoundryApiKey'
+    'Grant-FoundryRole'
+    'Remove-FoundryDeployment'
+    'Get-FoundryRoleAssignment'
+    'Get-FoundryAccountKey'
+    'Get-FoundrySubscriptionContext'
+    'Connect-FoundryAccount'
+    'Reset-FoundryAuthState'
+    'Test-FoundryAuthError'
+    'Get-FoundryDeviceCodeMessage'
+    'Test-FoundryWamAvailable'
+    'Test-FoundryPolicyBlock'
+    'Test-FoundryInteractionError'
+    'Test-FoundryTenantTokenError'
+    'Get-FoundryTenantList'
+    'Enable-FoundryProjectManagement'
+    'Set-FoundryReadOnly'
+    'Test-FoundryReadOnly'
+
+    # plumbing
+    'New-FoundryCancellation'
+    'Stop-FoundryOperation'
+    'Test-FoundryCancelled'
+    'Get-FoundryRestStats'
+    'Invoke-FoundryRest'
+    'Get-FoundryLogBuffer'
+    'Get-FoundryLogPath'
+    'Write-FoundryLog'
+    'Write-FoundryAudit'
+    'Get-FoundrySettings'
+    'Save-FoundrySettings'
+    'Get-FoundrySettingsPath'
+    'Get-FoundrySubscriptionList'
+    'Test-FoundryDiagnosticSetting'
+
+    # GUI
+    'Show-FoundryAdmin'
+)
